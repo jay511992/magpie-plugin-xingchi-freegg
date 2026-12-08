@@ -1,0 +1,124 @@
+# Xingchi 多站点 + FreeGG
+
+在 Magpie 中用一个插件管理八个供应商。基于 `magpie-plugin-xingchi@0.11.0`，保留原有七个供应商及其多账号、浏览器登录、模型分组、余额、签到和协议处理；新增 FreeGG，并补全 OpenMinds 每日领取。
+
+## 安装
+
+```sh
+magpie plugin add github:jay511992/magpie-plugin-xingchi-freegg
+magpie plugin login freegg
+magpie plugin login openminds
+```
+
+已有 Xingchi 或 OpenMinds 插件时，先用 `magpie plugin list` 查看安装状态，再选择由本插件服务的供应商，例如：
+
+```sh
+magpie plugin use magpie-plugin-xingchi-freegg openminds
+magpie plugin use magpie-plugin-xingchi-freegg xingchi
+```
+
+对其余需要切换的供应商执行相同命令。供应商 ID 保持不变，既有账号继续使用；旧插件可保留作为回滚项。需要切回时，用同一命令指定旧插件名称。
+
+## 八个供应商分别保存账号
+
+| 供应商 ID | 站点 | 登录方式与签到 |
+| --- | --- | --- |
+| `xingchi` | [星驰](https://xingchiapi.com) | 浏览器、API Key、网页令牌；原有面板签到 |
+| `chatflowsai` | [ChatflowsAI](https://ai.chatflowsai.com) | 同上；原有自定义签到 |
+| `omniai` | [OmniAI](https://sub.omniai.cc) | 同上；原有自定义签到 |
+| `apifuli` | [Apifuli](https://apifuli.com) | 同上；原有兑换签到 |
+| `apikey-casa` | [Apikey Casa](https://apikey.casa) | 同上；额度刷新时保留自动补签 |
+| `qingxiang` | [轻享AI](https://gogo.aiqingxiang.xyz) | 同上；额度刷新时保留自动补签 |
+| `openminds` | [OpenMinds](https://openminds.one) | 浏览器、API Key、网页令牌；新增每日领取 |
+| `freegg` | [FreeGG](https://freegg.app) | 长期只读令牌查询余额；独立模型 API Key |
+
+登录命令为 `magpie plugin login <供应商 ID>`。模型前缀也是对应 ID，例如 `openminds/…`。原七站继续以邮箱区分同站多账号；早期保存在 `xingchi` 下、带有站点元数据的账号仍按原站点路由。
+
+原七站的浏览器登录会打开独立 Chrome/Edge 窗口，使用临时 profile。登录后插件读取网页会话和可用模型 Key；登录过程可能创建缺少的分组 Key，或为插件创建的未分组 Key 补上分组。仅刷新模型目录不会创建 Key。
+
+可通过 `XINGCHI_BROWSER` 指定浏览器，通过 `XINGCHI_PROFILE` 指定临时 profile 的父目录。
+
+## FreeGG：余额令牌与模型 Key 分开添加
+
+- **长期只读令牌（余额）**：填写 FreeGG 安全设置生成的长期令牌。插件读取 `/api/user/self`，结合 `/api/status` 的 `quota_per_unit` 显示本人 USD 余额。
+- **模型 API Key（模型调用）**：单独填写模型 Key，验证实时 `/v1/models` 目录。该 Key 不用于面板余额查询。
+
+余额账号不提供模型目录。模型账号需要查余额时，再添加只读令牌账号。FreeGG 的签到钩子当前返回 `inactive`；本插件未实现 FreeGG 领取接口。
+
+模型请求只能发往配置的同源模型路径；跨域或面板路径会被拒绝，不自动跟随重定向。
+
+## OpenMinds：沿用旧账号，新增每日领取
+
+已有账号无需迁移。插件兼容旧的 `metadata.accessToken`、`metadata.refreshToken`、`metadata.email`，以及 API 类型账号的 `key` 和浏览器账号的 `access`。
+
+新增账号可选择浏览器登录或网页令牌。网页令牌支持裸 `access_token` 或以下 JSON：
+
+```json
+{"access_token":"…","refresh_token":"…"}
+```
+
+在已登录的站点控制台复制：
+
+```js
+copy(JSON.stringify({
+  access_token: localStorage.getItem("auth_token"),
+  refresh_token: localStorage.getItem("refresh_token")
+}))
+```
+
+将 JSON 粘到“网页 access_token”中。API Key 可填写本人已有 Key；留空时沿用上游的自动选择/配置分组 Key 流程。只有模型 Key、没有网页会话的账号不能签到。
+
+在 Magpie 的 OpenMinds 账号设置中开启每日签到，并在需要调度时保持 Magpie 运行。
+
+每次领取先验证账号身份，再读取 `GET /claim/api/status`。已领取、暂停、余额已满时不提交。可领取时最多发送一次 `POST /claim/api/daily`，随后通过 GET 确认；即使 POST 响应丢失，也不会自动重发。结果不明时会提示“已提交，结果尚未确认”，请先查询网站记录。
+
+会话返回 401 时，插件使用刷新令牌续期并核对邮箱，写回时在宿主账号锁内保留最新模型 Key。OpenMinds 的 `/api/v1/` 面板请求包含 `X-User-UI-Request: 1`；领取接口和模型接口不带这个头。
+
+## 原有协议与对话能力继续保留
+
+- 原七站保留 Responses 协议改写、UA 预设、模型分组与倍率、实时目录和工具能力探测。目录刷新可能发出小型模型探测请求，消耗以站点计费为准。
+- Xingchi 等启用对话限制的站点保留动态轮次学习、原文历史封装和高预算下的追加式冻结。Apifuli、Apikey Casa、轻享AI、OpenMinds 不启用轮次学习与历史封装。
+- ChatflowsAI 保留每会话滚动一小时 100 次用户输入限制，以及默认的整段流缓冲。缓冲减少流中断后无法切换供应商的问题，但会延后首字显示。
+- 原七站的模型规格和推理选项沿用基底；FreeGG 仅使用实时目录，通用规格为 `128000` 上下文、`32768` 输出。实际能力与额度以上游为准。
+
+```sh
+magpie plugin options magpie-plugin-xingchi-freegg '{"userAgent":"opencode","historyPacking":true,"preserveMax":true,"bufferChatflowsStream":true,"codexAutoHandoff":false,"codexAutoOpen":true}'
+```
+
+`userAgent` 可选 `opencode`、`claude`、`cline`、`cursor`、`omp`、`pi`、`kilo`、`roo` 或完整字符串。顶层 `baseUrl`、`panelBaseUrl` 仍只覆盖 Xingchi，不会改道其他六个原站点。
+
+FreeGG 地址可单独设置为 `sites.freegg` 的 `panelBaseUrl`、`apiBaseUrl`、`baseUrl`；地址须为 HTTPS，本机测试可用 loopback HTTP。
+
+### 可选的 Codex 自动续接
+
+保留 [Codex Stop 钩子示例](examples/codex-handoff.hooks.json) 和 `scripts/codex-handoff.mjs`。此功能需要将插件作为本地绝对路径登记；脚本与 Magpie 使用的插件必须是同一目录。
+
+将示例合并到已有的 Codex `hooks.json`，把 `<PLUGIN_DIRECTORY>` 替换为实际插件目录，再开启 `codexAutoHandoff`。`--all-projects` 覆盖原七站的本机 Codex 会话；可替换为单个项目目录以缩小范围。FreeGG 不参与此上限学习与续接。
+
+续接依据已观察到的有效轮次预算创建只读新会话，只传递选中的文字摘录，不自动带入图片和全部工具输出。`codexAutoOpen: false` 可禁止自动打开。关闭 `codexAutoHandoff` 即停止自动续接。
+
+## 开发、打包与验收
+
+需要 Node.js 22+。运行时没有新增第三方依赖。
+
+```sh
+npm test
+npm run package:magpie
+```
+
+Windows 打包脚本生成 npm TGZ、ZIP 和可安装目录，位置记录在 `dist/magpie-package.json`。
+
+宿主测试自动发现本机 Magpie 的 Bun 和插件宿主，也可设置 `MAGPIE_BUN`、`MAGPIE_HOST`。它使用独立临时账号文件，网络仅连接本地 HTTP fixture；未安装宿主时该项会跳过。设置 `MAGPIE_PLUGIN_UNDER_TEST` 可检查解压后的打包目录或实际安装目录。测试记录放在系统临时目录，或 `MAGPIE_TEST_OUTPUT` 指定的目录。
+
+已通过本地测试的范围包括八个供应商注册、FreeGG 余额与模型 Key 分离、OpenMinds 旧账号/续期、单次领取、模型工具调用与 SSE，以及宿主重启后的凭据保存。真实站点登录、真实模型调用、领取到账和次日调度仍需按下列清单验收。
+
+### 真实环境验收清单
+
+- [ ] Magpie 插件页显示本插件，八个供应商均可见；各供应商的服务来源选择本插件。
+- [ ] 原七站既有账号仍能读取对应站点余额和模型，不出现重复供应商或跨站账号覆盖。
+- [ ] FreeGG 只读令牌显示正确余额；单独添加模型 Key 后能读取目录并完成一次模型请求。
+- [ ] OpenMinds 旧账号无需重登即可读取余额；当天未领取时手动执行一次，并核对网站记录和到账金额。
+- [ ] 再次执行 OpenMinds 签到显示已领取；暂停或余额已满时不提交领取。
+- [ ] 网页会话过期后续期仍属于同一账号，模型 Key 保持正确；保持 Magpie 运行，核对次日调度。
+
+来源与 MIT 许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 和 [LICENSE](LICENSE)。

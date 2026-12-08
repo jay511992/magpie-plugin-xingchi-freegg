@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"<PLUGIN_DIRECTORY>/scripts/codex-handoff.mjs\" magpie --all-projects",
+            "timeout": 120
+          }
+        ]
+      }
+    ]
+  }
+}

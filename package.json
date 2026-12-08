@@ -1,0 +1,69 @@
+{
+  "name": "magpie-plugin-xingchi-freegg",
+  "version": "0.12.0",
+  "description": "Xingchi 多站点 Magpie 插件：保留七个供应商，新增 FreeGG，并补全 OpenMinds 每日领取",
+  "type": "module",
+  "main": "./index.mjs",
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "package:magpie": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1"
+  },
+  "files": [
+    "index.mjs",
+    "freegg.mjs",
+    "browser.mjs",
+    "sites.mjs",
+    "history.mjs",
+    "history-freeze.mjs",
+    "turn-limits.mjs",
+    "stream-limits.mjs",
+    "scripts/codex-handoff.mjs",
+    "examples/codex-handoff.hooks.json",
+    "README.md",
+    "THIRD_PARTY_NOTICES.md",
+    "LICENSE",
+    "icon.svg",
+    "icons/128.png"
+  ],
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "magpie",
+    "xingchi",
+    "chatflowsai",
+    "omniai",
+    "apifuli",
+    "apikey-casa",
+    "qingxiang",
+    "openminds",
+    "freegg",
+    "provider",
+    "checkin",
+    "magpie-plugin"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jay511992/magpie-plugin-xingchi-freegg.git"
+  },
+  "bugs": {
+    "url": "https://github.com/jay511992/magpie-plugin-xingchi-freegg/issues"
+  },
+  "homepage": "https://github.com/jay511992/magpie-plugin-xingchi-freegg#readme",
+  "magpie": {
+    "icon": "https://raw.githubusercontent.com/jay511992/magpie-plugin-xingchi-freegg/main/icon.svg",
+    "name": "Xingchi 多站点 + FreeGG",
+    "summary": {
+      "en": "Eight providers in one plugin: Xingchi, ChatflowsAI, OmniAI, Apifuli, Apikey Casa, Qingxiang, OpenMinds daily claims, and FreeGG wallet/model keys.",
+      "zh": "保留星驰、ChatflowsAI、OmniAI、Apifuli、Apikey Casa、轻享AI、OpenMinds 的多站点能力；新增 FreeGG 余额与模型 Key，补全 OpenMinds 每日领取。"
+    },
+    "maxConcurrency": 4,
+    "options": {
+      "historyPacking": true,
+      "preserveMax": true,
+      "bufferChatflowsStream": true,
+      "codexAutoHandoff": false,
+      "codexAutoOpen": true
+    }
+  }
+}

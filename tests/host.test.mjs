@@ -1,0 +1,229 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, readdir, stat, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import { test } from 'node:test';
+
+async function runtime() {
+  if (process.env.MAGPIE_HOST && process.env.MAGPIE_BUN) return { host: process.env.MAGPIE_HOST, bun: process.env.MAGPIE_BUN };
+  const cache = join(process.env.XDG_CACHE_HOME ?? join(homedir(), '.cache'), 'magpie');
+  try {
+    const folder = join(cache, 'plugin-host');
+    const candidates = await Promise.all((await readdir(folder)).filter(name => /^host-.*\.js$/.test(name)).map(async name => ({
+      path: join(folder, name), modified: (await stat(join(folder, name))).mtimeMs,
+    })));
+    candidates.sort((a, b) => b.modified - a.modified);
+    const versions = (await readdir(join(cache, 'bun'))).filter(name => /^\d+\.\d+\.\d+$/.test(name))
+      .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+    const bun = join(cache, 'bun', versions[0], process.platform === 'win32' ? 'magpie-bun.exe' : 'magpie-bun');
+    await stat(bun);
+    if (candidates[0]) return { host: candidates[0].path, bun };
+  } catch {}
+}
+
+test('Magpie loads all eight providers and persists FreeGG and OpenMinds through login, models, claims and restart', { timeout: 60000 }, async t => {
+  const executable = await runtime();
+  if (!executable) return t.skip('Set MAGPIE_HOST and MAGPIE_BUN to run the installed Magpie host');
+  const output = process.env.MAGPIE_TEST_OUTPUT ?? tmpdir();
+  await mkdir(output, { recursive: true });
+  const directory = await mkdtemp(join(output, 'magpie-eight-provider-'));
+  const authPath = join(directory, 'fixture-accounts.json');
+  const pluginPath = process.env.MAGPIE_PLUGIN_UNDER_TEST ?? fileURLToPath(new URL('../', import.meta.url));
+  const preload = fileURLToPath(new URL('./fixtures/route-fetch.mjs', import.meta.url));
+  const key = slot => `fixture-model-key-${slot}-` + 'k'.repeat(24);
+  const token = slot => `fixture-panel-session-${slot}-` + 's'.repeat(24);
+  const refresh = 'fixture-refresh-' + 'r'.repeat(24);
+  const renewed = 'fixture-renewed-' + 'n'.repeat(24);
+  const nextRefresh = 'fixture-next-refresh-' + 'f'.repeat(24);
+  const claimed = new Set([2]);
+  const traffic = [];
+  let claimPosts = 0;
+  let refreshPosts = 0;
+  let expired = false;
+  const server = createServer(async (request, response) => {
+    try {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : undefined;
+      const path = new URL(request.url, 'http://localhost').pathname;
+      const authorization = request.headers.authorization?.slice(7);
+      const slot = authorization === token(2) || authorization === key(2) ? 2 : 1;
+      const source = request.headers['x-magpie-fixture-origin'];
+      traffic.push({ method: request.method, path, slot, source });
+      const json = (value, status = 200) => {
+        response.statusCode = status;
+        response.setHeader('content-type', 'application/json');
+        response.end(JSON.stringify(value));
+      };
+      const panel = data => json({ code: 0, data });
+      if (source === 'https://openminds.one') {
+        assert.equal(request.headers['x-user-ui-request'], path.startsWith('/api/v1/') ? '1' : undefined);
+        if (expired && authorization === token(1) && path.startsWith('/api/v1/')) return json({ code: 401 }, 401);
+      }
+      if (path === '/api/user/self') return json({ success: true, data: { id: 51, username: 'freegg-fixture', quota: 3750000 } });
+      if (path === '/api/status') return json({ success: true, data: { checkin_enabled: false, quota_per_unit: 250000 } });
+      if (path === '/api/v1/auth/me' || path === '/api/v1/user/profile') {
+        return panel({ id: slot, username: `account-${slot}`, email: `account-${slot}@example.test`, balance: 20 + slot });
+      }
+      if (path === '/api/v1/groups/available') return panel([]);
+      if (path.startsWith('/api/v1/usage/')) return panel({ today_actual_cost: 0, total_actual_cost: 0, today_requests: 0, today_tokens: 0 });
+      if (path === '/api/v1/auth/refresh') {
+        assert.equal(body.refresh_token, refresh);
+        refreshPosts++;
+        return panel({ access_token: renewed, refresh_token: nextRefresh, expires_in: 3600 });
+      }
+      if (path === '/v1/usage') return json({ balance: 20 + slot, unit: 'USD', usage: {} });
+      if (path === '/v1/models') return json({ data: [{ id: 'gpt-6.1-sol' }] });
+      if (path === '/v1/responses') {
+        assert.equal(authorization, key(1));
+        if (body.stream) {
+          response.setHeader('content-type', 'text/event-stream');
+          response.write('event: response.output_text.delta\ndata: {"delta":"host-stream-ok"}\n\n');
+          return response.end('event: response.completed\ndata: {"type":"response.completed"}\n\n');
+        }
+        return json({ id: 'fixture-response', status: 'completed', output: [{ type: 'function_call',
+          call_id: 'fixture-call', name: 'smoke_tool', arguments: '{"ok":true}' }] });
+      }
+      if (path === '/claim/api/status') return json({ enabled: true, claimed_today: claimed.has(slot),
+        claimed_amount: claimed.has(slot) ? 5 : 0, available: claimed.has(slot) ? 0 : 5, balance: 20 + slot });
+      if (path === '/claim/api/daily') { claimPosts++; claimed.add(slot); return json({ amount: 5 }); }
+      return json({ error: 'Unexpected local fixture endpoint' }, 404);
+    } catch (error) {
+      response.statusCode = 500;
+      response.end(JSON.stringify({ error: error.message }));
+    }
+  });
+  await new Promise(done => server.listen(0, '127.0.0.1', done));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const suppliers = ['xingchi', 'chatflowsai', 'omniai', 'apifuli', 'apikey-casa', 'qingxiang', 'openminds', 'freegg'];
+  const hosts = [];
+  const logs = [];
+  const launch = async () => {
+    const child = spawn(executable.bun, ['run', '--preload', preload, executable.host], {
+      cwd: directory, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, MAGPIE_FIXTURE_ORIGIN: origin },
+    });
+    let nextId = 0;
+    const pending = new Map();
+    const host = {
+      rpc: (method, params = {}) => new Promise((done, reject) => {
+        const id = ++nextId;
+        const timer = setTimeout(() => { pending.delete(id); reject(new Error(`Magpie ${method} timed out`)); }, 15000);
+        pending.set(id, { done, reject, timer, stream: method === 'fetch', chunks: [] });
+        child.stdin.write(JSON.stringify({ id, method, params }) + '\n');
+      }),
+      async stop() {
+        if (child.exitCode !== null) return;
+        child.stdin.end();
+        await new Promise(done => child.once('exit', done));
+      },
+    };
+    hosts.push(host);
+    child.once('exit', code => {
+      for (const waiting of pending.values()) {
+        clearTimeout(waiting.timer);
+        waiting.reject(new Error(`Magpie host exited: ${code}`));
+      }
+      pending.clear();
+    });
+    createInterface({ input: child.stdout }).on('line', line => {
+      let message;
+      try { message = JSON.parse(line); } catch { logs.push(line); return; }
+      const waiting = pending.get(message.id);
+      if (!waiting) { if (message.event === 'log') logs.push(message.message); return; }
+      if (message.event === 'head') { waiting.head = message; return; }
+      if (message.event === 'chunk') { waiting.chunks.push(Buffer.from(message.data, 'base64')); return; }
+      clearTimeout(waiting.timer);
+      pending.delete(message.id);
+      if (message.error) waiting.reject(new Error(message.error.message));
+      else waiting.done(waiting.stream ? { ...waiting.head, text: Buffer.concat(waiting.chunks).toString() } : message.result);
+    });
+    child.stderr.on('data', chunk => logs.push(chunk.toString()));
+    const initialized = await host.rpc('init', { directory, authPath, plugins: [{ spec: pluginPath, target: pluginPath }] });
+    assert.ok(initialized.plugins.length >= 1);
+    for (const plugin of initialized.plugins) assert.equal(plugin.error, undefined, plugin.error);
+    return host;
+  };
+  t.after(async () => {
+    await Promise.all(hosts.map(host => host.stop()));
+    server.closeAllConnections();
+    await new Promise(done => server.close(done));
+    await writeFile(join(directory, 'host.log'), logs.join('\n'));
+    await writeFile(join(directory, 'traffic.json'), JSON.stringify(traffic, null, 2));
+  });
+
+  const host = await launch();
+  const providers = await host.rpc('providers');
+  assert.deepEqual(providers.map(provider => provider.id).sort(), [...suppliers].sort());
+  const freegg = providers.find(provider => provider.id === 'freegg');
+  const sessionMethod = freegg.methods.findIndex(method => method.label.includes('只读令牌'));
+  const freeggAccount = await host.rpc('apiKey', { provider: 'freegg', method: sessionMethod, inputs: { accessToken: token('freegg') } });
+  assert.equal(freeggAccount.ok, true, freeggAccount.error);
+  const wallet = await host.rpc('usage', { provider: 'freegg', account: freeggAccount.account });
+  assert.equal(wallet.error, '');
+  assert.equal(wallet.balance, '15.00 USD');
+  assert.equal((await host.rpc('checkin', { provider: 'freegg', account: freeggAccount.account })).outcome, 'inactive');
+  const freeggKeyMethod = freegg.methods.findIndex(method => method.label.includes('模型 API Key'));
+  assert.equal((await host.rpc('apiKey', { provider: 'freegg', method: freeggKeyMethod, inputs: { apiKey: key('freegg') } })).ok, true);
+
+  const openminds = providers.find(provider => provider.id === 'openminds');
+  const webMethod = openminds.methods.findIndex(method => method.label.includes('网页令牌'));
+  const accounts = [];
+  for (const slot of [1, 2]) {
+    const result = await host.rpc('apiKey', { provider: 'openminds', method: webMethod, inputs: {
+      accessToken: token(slot), refreshToken: refresh, apiKey: key(slot),
+    } });
+    assert.equal(result.ok, true, result.error);
+    accounts.push(result.account);
+  }
+  assert.notEqual(accounts[0], accounts[1]);
+  const catalog = (await host.rpc('providers')).find(provider => provider.id === 'openminds');
+  assert.ok(catalog.models.some(model => (typeof model === 'string' ? model : model.id) === 'gpt-6.1-sol'));
+  const fetchModel = stream => host.rpc('fetch', {
+    provider: 'openminds', account: accounts[0], model: 'gpt-6.1-sol', npm: '@ai-sdk/openai',
+    url: 'https://openminds.one/v1/responses', method: 'POST', headers: { 'content-type': 'application/json' },
+    body: Buffer.from(JSON.stringify({ model: 'gpt-6.1-sol', input: 'local smoke', stream,
+      tools: [{ type: 'function', name: 'smoke_tool', parameters: { type: 'object', properties: {} } }],
+      tool_choice: { type: 'function', name: 'smoke_tool' },
+    })).toString('base64'),
+  });
+  const response = await fetchModel(false);
+  assert.equal(response.status, 200);
+  assert.equal(JSON.parse(response.text).output[0].name, 'smoke_tool');
+  const stream = await fetchModel(true);
+  assert.equal(stream.status, 200);
+  assert.match(stream.text, /host-stream-ok/);
+  assert.match(stream.text, /response.completed/);
+  assert.equal((await host.rpc('usage', { provider: 'openminds', account: accounts[0] })).balance, '21.00 USD');
+  const first = await host.rpc('checkin', { provider: 'openminds', account: accounts[0] });
+  assert.equal(first.outcome, 'claimed');
+  assert.equal(first.credit, 5);
+  assert.equal((await host.rpc('checkin', { provider: 'openminds', account: accounts[0] })).outcome, 'done');
+  assert.equal(claimPosts, 1);
+  await host.stop();
+  const saved = JSON.parse(await readFile(authPath, 'utf8'));
+  assert.equal(saved[accounts[0]].key, key(1));
+  assert.equal(saved[accounts[1]].metadata.accessToken, token(2));
+  assert.equal(saved[freeggAccount.account].panelToken, token('freegg'));
+  expired = true;
+  const restarted = await launch();
+  assert.equal((await restarted.rpc('checkin', { provider: 'openminds', account: accounts[0] })).outcome, 'done');
+  await restarted.stop();
+  const restored = JSON.parse(await readFile(authPath, 'utf8'));
+  assert.equal(restored[accounts[0]].key, key(1));
+  assert.equal(restored[accounts[0]].metadata.accessToken, renewed);
+  assert.equal(restored[accounts[0]].metadata.refreshToken, nextRefresh);
+  assert.equal(restored[accounts[1]].metadata.accessToken, token(2));
+  assert.equal(refreshPosts, 1);
+  assert.equal(claimPosts, 1);
+  await writeFile(join(directory, 'result.json'), JSON.stringify({
+    passed: true, plugin: pluginPath, host: executable.host, bun: executable.bun,
+    providers: suppliers, claimPosts, refreshPosts,
+    verified: ['eight provider registration', 'FreeGG wallet and model key', 'OpenMinds legacy API accounts',
+      'live model catalog', 'Responses tools and SSE', 'isolated accounts', 'claim once', 'restart and refresh persistence'],
+  }, null, 2));
+});
