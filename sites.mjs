@@ -18,9 +18,6 @@ export const SITES = Object.freeze({
       statusPath: "/api/checkin/status",
       claimPath: "/api/checkin",
     }),
-    // 该站的回复流偶尔在 200 之后中断。先读完整段再交给 magpie，
-    // 失败时保持零输出，路由组才能切到下一个供应商。
-    bufferStreams: true,
     // 网关 /v1/usage 可能停用或只有 key 级读数；面板的 dashboard/stats
     // 是账号级 actual cost，计费卡片优先用它。
     panelUsageAuthoritative: true,

@@ -78,12 +78,14 @@ copy(JSON.stringify({
 
 - 原七站保留 Responses 协议改写、UA 预设、模型分组与倍率、实时目录和工具能力探测。目录刷新可能发出小型模型探测请求，消耗以站点计费为准。
 - Xingchi 等启用对话限制的站点保留动态轮次学习、原文历史封装和高预算下的追加式冻结。Apifuli、Apikey Casa、轻享AI、OpenMinds 不启用轮次学习与历史封装。
-- ChatflowsAI 保留每会话滚动一小时 100 次用户输入限制，以及默认的整段流缓冲。缓冲减少流中断后无法切换供应商的问题，但会延后首字显示。
+- ChatflowsAI 保留每会话滚动一小时 100 次用户输入限制；回复按流式增量转发，不等待整段回复结束。
 - 原七站的模型规格和推理选项沿用基底；FreeGG 仅使用实时目录，通用规格为 `128000` 上下文、`32768` 输出。实际能力与额度以上游为准。
 
 ```sh
-magpie plugin options magpie-plugin-xingchi-freegg '{"userAgent":"opencode","historyPacking":true,"preserveMax":true,"bufferChatflowsStream":true,"codexAutoHandoff":false,"codexAutoOpen":true}'
+magpie plugin options magpie-plugin-xingchi-freegg '{"userAgent":"opencode","historyPacking":true,"preserveMax":true,"codexAutoHandoff":false,"codexAutoOpen":true}'
 ```
+
+`bufferChatflowsStream` 已移除，旧配置中保留该字段也会被忽略。
 
 `userAgent` 可选 `opencode`、`claude`、`cline`、`cursor`、`omp`、`pi`、`kilo`、`roo` 或完整字符串。顶层 `baseUrl`、`panelBaseUrl` 仍只覆盖 Xingchi，不会改道其他六个原站点。
 
@@ -110,12 +112,13 @@ Windows 打包脚本生成 npm TGZ、ZIP 和可安装目录，位置记录在 `d
 
 宿主测试自动发现本机 Magpie 的 Bun 和插件宿主，也可设置 `MAGPIE_BUN`、`MAGPIE_HOST`。它使用独立临时账号文件，网络仅连接本地 HTTP fixture；未安装宿主时该项会跳过。设置 `MAGPIE_PLUGIN_UNDER_TEST` 可检查解压后的打包目录或实际安装目录。测试记录放在系统临时目录，或 `MAGPIE_TEST_OUTPUT` 指定的目录。
 
-已通过本地测试的范围包括 25 项测试：八个供应商注册、FreeGG 余额与模型 Key 分离、OpenMinds 旧账号/续期、异号续期拒绝、重定向领取保护、单次领取、模型工具调用与 SSE，以及宿主重启后的凭据保存。真实站点登录、真实模型调用、领取到账和次日调度仍需按下列清单验收。
+本地测试覆盖八个供应商注册、FreeGG 余额与模型 Key 分离、OpenMinds 旧账号/续期、异号续期拒绝、重定向领取保护、单次领取、模型工具调用与 SSE，以及宿主重启后的凭据保存。ChatflowsAI 回归测试还覆盖增量文本与工具事件、旧缓冲选项、旧账号路由，以及未带结束事件的 SSE 原样转发。真实站点登录、真实模型调用、领取到账和次日调度仍需按下列清单验收。
 
 ### 真实环境验收清单
 
 - [ ] Magpie 插件页显示本插件，八个供应商均可见；各供应商的服务来源选择本插件。
 - [ ] 原七站既有账号仍能读取对应站点余额和模型，不出现重复供应商或跨站账号覆盖。
+- [ ] ChatflowsAI 长回复逐步显示，工具调用可正常续发；旧配置中的 `bufferChatflowsStream: true` 不会恢复整段等待。
 - [ ] FreeGG 只读令牌显示正确余额；单独添加模型 Key 后能读取目录并完成一次模型请求。
 - [ ] OpenMinds 旧账号无需重登即可读取余额；当天未领取时手动执行一次，并核对网站记录和到账金额。
 - [ ] 再次执行 OpenMinds 签到显示已领取；暂停或余额已满时不提交领取。

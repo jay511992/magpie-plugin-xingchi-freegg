@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-xingchi-freegg",
-  "version": "0.12.0",
+  "version": "0.12.1",
   "description": "Xingchi 多站点 Magpie 插件：保留七个供应商，新增 FreeGG，并补全 OpenMinds 每日领取",
   "type": "module",
   "main": "./index.mjs",
@@ -61,7 +61,6 @@
     "options": {
       "historyPacking": true,
       "preserveMax": true,
-      "bufferChatflowsStream": true,
       "codexAutoHandoff": false,
       "codexAutoOpen": true
     }

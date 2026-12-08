@@ -82,6 +82,12 @@ test('Magpie loads all eight providers and persists FreeGG and OpenMinds through
         assert.equal(authorization, key(1));
         if (body.stream) {
           response.setHeader('content-type', 'text/event-stream');
+          if (source === 'https://ai.chatflowsai.com' && request.headers['x-fixture-truncated'] === '1') {
+            return response.end('event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"chatflows-partial"}\n\n');
+          }
+          if (source === 'https://ai.chatflowsai.com') {
+            response.write('event: response.output_item.added\ndata: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_host","call_id":"call_host","name":"smoke_tool","arguments":"{\\\"ok\\\":true}","status":"completed"}}\n\n');
+          }
           response.write('event: response.output_text.delta\ndata: {"delta":"host-stream-ok"}\n\n');
           return response.end('event: response.completed\ndata: {"type":"response.completed"}\n\n');
         }
@@ -143,7 +149,9 @@ test('Magpie loads all eight providers and persists FreeGG and OpenMinds through
       else waiting.done(waiting.stream ? { ...waiting.head, text: Buffer.concat(waiting.chunks).toString() } : message.result);
     });
     child.stderr.on('data', chunk => logs.push(chunk.toString()));
-    const initialized = await host.rpc('init', { directory, authPath, plugins: [{ spec: pluginPath, target: pluginPath }] });
+    const initialized = await host.rpc('init', { directory, authPath,
+      plugins: [{ spec: pluginPath, target: pluginPath, options: { bufferChatflowsStream: true } }],
+    });
     assert.ok(initialized.plugins.length >= 1);
     for (const plugin of initialized.plugins) assert.equal(plugin.error, undefined, plugin.error);
     return host;
@@ -159,6 +167,27 @@ test('Magpie loads all eight providers and persists FreeGG and OpenMinds through
   const host = await launch();
   const providers = await host.rpc('providers');
   assert.deepEqual(providers.map(provider => provider.id).sort(), [...suppliers].sort());
+  const chatflows = providers.find(provider => provider.id === 'chatflowsai');
+  const chatflowsKeyMethod = chatflows.methods.findIndex(method => method.label.includes('API key'));
+  const chatflowsAccount = await host.rpc('apiKey', {
+    provider: 'chatflowsai', method: chatflowsKeyMethod, inputs: { apiKey: key(1) },
+  });
+  assert.equal(chatflowsAccount.ok, true, chatflowsAccount.error);
+  const fetchChatflows = truncated => host.rpc('fetch', {
+    provider: 'chatflowsai', account: chatflowsAccount.account, model: 'gpt-6.1-sol', npm: '@ai-sdk/openai',
+    url: 'https://ai.chatflowsai.com/v1/responses', method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-fixture-truncated': truncated ? '1' : '0' },
+    body: Buffer.from(JSON.stringify({ model: 'gpt-6.1-sol', input: 'chatflows host smoke', stream: true })).toString('base64'),
+  });
+  const chatflowsStream = await fetchChatflows(false);
+  assert.equal(chatflowsStream.status, 200);
+  assert.match(chatflowsStream.text, /"call_id":"call_host"/);
+  assert.match(chatflowsStream.text, /response.completed/);
+  const beforePartial = traffic.filter(request => request.source === 'https://ai.chatflowsai.com' && request.path === '/v1/responses').length;
+  const chatflowsPartial = await fetchChatflows(true);
+  assert.equal(chatflowsPartial.status, 200);
+  assert.equal(chatflowsPartial.text, 'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"chatflows-partial"}\n\n');
+  assert.equal(traffic.filter(request => request.source === 'https://ai.chatflowsai.com' && request.path === '/v1/responses').length, beforePartial + 1);
   const freegg = providers.find(provider => provider.id === 'freegg');
   const sessionMethod = freegg.methods.findIndex(method => method.label.includes('只读令牌'));
   const freeggAccount = await host.rpc('apiKey', { provider: 'freegg', method: sessionMethod, inputs: { accessToken: token('freegg') } });
@@ -223,7 +252,8 @@ test('Magpie loads all eight providers and persists FreeGG and OpenMinds through
   await writeFile(join(directory, 'result.json'), JSON.stringify({
     passed: true, plugin: pluginPath, host: executable.host, bun: executable.bun,
     providers: suppliers, claimPosts, refreshPosts,
-    verified: ['eight provider registration', 'FreeGG wallet and model key', 'OpenMinds legacy API accounts',
+    verified: ['eight provider registration', 'ChatflowsAI tools and incomplete SSE with obsolete buffering enabled',
+      'FreeGG wallet and model key', 'OpenMinds legacy API accounts',
       'live model catalog', 'Responses tools and SSE', 'isolated accounts', 'claim once', 'restart and refresh persistence'],
   }, null, 2));
 });

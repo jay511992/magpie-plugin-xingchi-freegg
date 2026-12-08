@@ -33,7 +33,7 @@ import { fileURLToPath } from "node:url"
 import { openBrowserSession } from "./browser.mjs"
 import { countResponsesModelTurns, countUserInputs, isPersonalUserInput, packResponsesHistory } from "./history.mjs"
 import { createTurnLimitCache, isTurnLimit, parseTurnFeedback, turnLimitScope } from "./turn-limits.mjs"
-import { bufferStreamResponse, inspectStreamTurnLimit } from "./stream-limits.mjs"
+import { inspectStreamTurnLimit } from "./stream-limits.mjs"
 import { SITES, resolveSite, siteAccount } from "./sites.mjs"
 import { createFreeggPlugin } from "./freegg.mjs"
 
@@ -1365,48 +1365,6 @@ export const _internal = {
   DEFAULT_UA,
 }
 
-// 只缓冲 Responses 的 SSE。Chat Completions 用 [DONE] 结束，现有扫描器
-// 不把它当终止事件，整段等待会误判成中断。
-function isResponsesStreamRequest(input, fetched) {
-  if (!fetched.ok || !fetched.headers.get("content-type")?.includes("text/event-stream")) return false
-  return /\/responses(?:[?#]|$)/.test(String(input?.url ?? input))
-}
-
-// 把 200 流里的上游错误映射成 magpie 能识别的状态：429 会歇账号，
-// 5xx 会换下一个成员，400 是请求本身的问题，不换供应商。
-function streamFailureStatus(message) {
-  const text = String(message ?? "")
-  if (/rate limit|too many requests|限流|请求过于频繁/i.test(text)) return 429
-  if (/context|too long|prompt is too long|exceeds|max.*token|token.*limit/i.test(text)) return 400
-  return 502
-}
-
-function upstreamFailureResponse(status, message) {
-  return Response.json({
-    error: {
-      type: "upstream_error",
-      code: "upstream_stream_failed",
-      message: String(message || "上游在回复完成前中断").slice(0, 1000),
-    },
-  }, { status })
-}
-
-// 上游已完整读完，再原样交给 magpie。去掉 content-length/encoding：
-// fetch 已解压，继续保留会按压缩字节去解一份明文。
-function bufferedReplyResponse(fetched, buffered) {
-  const headers = new Headers(fetched.headers)
-  for (const name of ["content-length", "content-encoding", "transfer-encoding"]) headers.delete(name)
-  const response = new Response(buffered.body, {
-    status: fetched.status,
-    statusText: fetched.statusText,
-    headers,
-  })
-  for (const name of ["url", "redirected", "type"]) {
-    Object.defineProperty(response, name, { value: fetched[name] })
-  }
-  return response
-}
-
 const userTurnWindows = new Map()
 
 function userInputFingerprint(item) {
@@ -1480,8 +1438,6 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
   const historyPacking = conversationLimits && options?.historyPacking !== false
   // 默认保留 GPT 的 max；只有显式关闭或上游明确拒绝时才降级 xhigh。
   const preserveMax = options?.preserveMax !== false
-  // ChatflowsAI 的 200 中断只有在本插件零输出时才允许 magpie 换成员。
-  const bufferStreams = site.bufferStreams === true && options?.bufferChatflowsStream !== false
   // ChatflowsAI 只按用户亲自输入计数；其他站点继续用原有的自适应模型轮数。
   const userTurnLimit = site.turnLimit?.unit === "user" ? site.turnLimit : undefined
   const modelTurnLimits = site.turnLimit?.modelActions !== false
@@ -2269,7 +2225,6 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
             let uaRetried = false
             let turnRetried = false
             let maxRetried = false
-            let streamRetried = false
             for (;;) {
               const sentHistory = scope ? JSON.parse(serialized).input : undefined
               const sentModels = countResponsesModelTurns(sentHistory)
@@ -2284,39 +2239,21 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
                 await turnLimits.remember(modelScope, proposed, "model")
               }
               const fetched = await fetch(input, { ...init, headers, body, redirect })
-              // ChatflowsAI 偶发 200 后中断。整段读完再交给 magpie：
-              // 成功时一次放出完整流，失败时这里仍是零输出，magpie 才会换成员。
-              const buffered = bufferStreams && isResponsesStreamRequest(input, fetched)
-                ? await bufferStreamResponse(fetched)
-                : null
               const canFallbackUa = !claudeRequest &&
-                (fetched.status === 403 || buffered?.errorCode === "client_not_allowed") &&
+                fetched.status === 403 &&
                 replayable && !uaRetried && headers.get("user-agent") !== DEFAULT_UA
               const peekForMax = maxRequested && !maxRetried
-              let inspected
-              if (buffered) {
-                inspected = {
-                  response: buffered.ok
-                    ? bufferedReplyResponse(fetched, buffered)
-                    : upstreamFailureResponse(streamFailureStatus(buffered.message), buffered.message),
-                  feedback: buffered.feedback,
-                  errorCode: buffered.errorCode,
-                  errorText: buffered.errorText,
-                  buffered: true,
-                }
-              } else {
-                inspected = scope || canFallbackUa || peekForMax ? await inspectStreamTurnLimit(fetched,
-                  (_limit, feedback) => rememberFeedback(feedback), {
-                    peek: (historyPacking && !turnRetried && canPack) || canFallbackUa || peekForMax,
-                  })
-                  : { response: fetched }
-              }
+              const inspected = scope || canFallbackUa || peekForMax ? await inspectStreamTurnLimit(fetched,
+                (_limit, feedback) => rememberFeedback(feedback), {
+                  peek: (historyPacking && !turnRetried && canPack) || canFallbackUa || peekForMax,
+                })
+                : { response: fetched }
               const res = inspected.response
               let feedback = inspected.feedback
               let clientNotAllowed = inspected.errorCode === "client_not_allowed"
               let errorText = String(inspected.errorText ?? "")
               let outputStarted = false
-              if (!inspected.buffered && replayable && feedback === undefined &&
+              if (replayable && feedback === undefined &&
                   !res.headers.get("content-type")?.includes("text/event-stream") &&
                   (!res.ok || res.headers.get("content-type")?.includes("application/json"))) {
                 const peek = await res.clone().text()
@@ -2328,16 +2265,6 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
                 errorText ||= String(error?.error?.message ?? error?.message ?? peek ?? "").slice(0, 500)
                 const output = error?.response?.output ?? error?.output
                 outputStarted = Array.isArray(output) && output.length > 0
-              }
-              // 缓冲流在零输出时中断：先在同一个账号上重试一次，别让 magpie
-              // 把这次瞬时中断记成 502 并让账号休息。缓冲区里没有发出的内容，
-              // 重试不会产生重复文本或重复工具调用。
-              const transientStream = buffered && !buffered.ok && fetched.ok && !buffered.tooLarge &&
-                (buffered.ended === false ||
-                  /interrupted|ECONNRESET|connection (?:lost|reset)|stream failed|socket/i.test(buffered.errorText))
-              if (transientStream && !streamRetried) {
-                streamRetried = true
-                continue
               }
               if (canFallbackUa && clientNotAllowed && !outputStarted) {
                 uaRetried = true
