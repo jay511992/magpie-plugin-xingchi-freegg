@@ -44,6 +44,9 @@ async function fixture(t, initial = {}) {
         (path === '/api/v1/auth/me' || path === '/claim/api/status')) {
       return reply(response, { code: 401 }, 401);
     }
+    if (state.expiredProfile && token === TOKEN && path === '/api/v1/user/profile') {
+      return reply(response, { code: 401 }, 401);
+    }
     if (path === '/api/v1/auth/me') {
       return reply(response, { code: 0, data: { id: 17, email: state.identity, username: 'legacy-user', balance: state.balance } });
     }
@@ -67,8 +70,12 @@ async function fixture(t, initial = {}) {
         next_reset_at: '2026-12-09T00:00:00+08:00',
       });
     }
-    if (path === '/claim/api/daily') {
+    if (path.startsWith('/claim/api/daily')) {
       state.posts++;
+      if (state.redirectClaim && path === '/claim/api/daily') {
+        response.writeHead(307, { location: '/claim/api/daily/' });
+        return response.end();
+      }
       if (state.dropPostResponse) {
         state.claimed = true;
         response.destroy();
@@ -249,4 +256,73 @@ test('an accepted but unconfirmed OpenMinds claim is not reported as a reward or
   assert.match(result.message, /已提交.*未确认/);
   assert.equal(result.credit, undefined);
   assert.equal(f.state.posts, 1);
+});
+
+test('an OpenMinds claim POST never follows a redirect and is not replayed', async t => {
+  const f = await fixture(t, { redirectClaim: true });
+  const result = await f.plugin.auth.checkin(async () => f.auth);
+  assert.equal(result.outcome, 'failed');
+  assert.equal(f.state.posts, 1);
+  assert.equal(f.state.requests.filter(request => request.path.startsWith('/claim/api/daily')).length, 1);
+});
+
+test('OpenMinds usage renewal rejects a refreshed session for another identity', async t => {
+  const f = await fixture(t, { expiredProfile: true, identity: 'other@example.test' });
+  await f.plugin.auth.usage(async () => f.auth);
+  assert.equal(f.state.refreshPosts, 1);
+  assert.equal(f.saved.length, 0);
+});
+
+test('OpenMinds auth.refresh rejects a refreshed session for another identity', async t => {
+  const f = await fixture(t, { identity: 'other@example.test' });
+  const renewed = await f.plugin.auth.refresh(f.auth);
+  assert.deepEqual(renewed, {});
+  assert.equal(f.saved.length, 0);
+});
+
+test('OpenMinds will not renew a session when the legacy account has no identity anchor', async t => {
+  const f = await fixture(t, { expired: true });
+  const unanchored = {
+    type: 'api',
+    key: MODEL_KEY,
+    metadata: { accessToken: TOKEN, refreshToken: REFRESH },
+  };
+  const result = await f.plugin.auth.checkin(async () => unanchored);
+  assert.equal(result.outcome, 'failed');
+  assert.equal(f.state.refreshPosts, 0);
+  assert.equal(f.state.posts, 0);
+});
+
+test('OpenMinds cannot save or claim if the account identity changed under its host lock', async t => {
+  const f = await fixture(t, { expired: true });
+  f.state.latestAuth = {
+    ...f.auth,
+    accountId: 'replacement@example.test',
+    metadata: { ...f.auth.metadata, email: 'replacement@example.test' },
+  };
+  const result = await f.plugin.auth.checkin(async () => f.auth);
+  assert.equal(result.outcome, 'failed');
+  assert.equal(f.saved.length, 0);
+  assert.equal(f.state.posts, 0);
+});
+
+test('OpenMinds usage and auth.refresh cannot rotate a session without a stored identity', async t => {
+  const f = await fixture(t, { expiredProfile: true });
+  const unanchored = {
+    type: 'api',
+    key: MODEL_KEY,
+    metadata: { accessToken: TOKEN, refreshToken: REFRESH },
+  };
+  await f.plugin.auth.usage(async () => unanchored);
+  assert.deepEqual(await f.plugin.auth.refresh(unanchored), {});
+  assert.equal(f.state.refreshPosts, 0);
+  assert.equal(f.saved.length, 0);
+});
+
+test('OpenMinds checkin rejects a refresh token belonging to another account', async t => {
+  const f = await fixture(t, { expired: true, identity: 'other@example.test' });
+  const result = await f.plugin.auth.checkin(async () => f.auth);
+  assert.equal(result.outcome, 'failed');
+  assert.equal(f.saved.length, 0);
+  assert.equal(f.state.posts, 0);
 });

@@ -197,7 +197,7 @@ function panelApiUrl(panelBase, path) {
 // 面板响应统一包一层 { code: 0, message: "success", data: {...} }，
 // 错误则是 { code, message, reason? }。这里统一拆成 { status, ok, data, reason, message }。
 async function requestPanelUrl(url, options = {}) {
-  const { token, method = "GET", body, ua, signal } = options
+  const { token, method = "GET", body, ua, signal, redirect = "follow" } = options
   const headers = { accept: "application/json" }
   if (token) headers.authorization = `Bearer ${token}`
   if (ua) headers["user-agent"] = ua
@@ -211,6 +211,7 @@ async function requestPanelUrl(url, options = {}) {
     method,
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
+    redirect,
     // 面板挂了就当没有，不能把宿主的额度查询一起拖死
     signal: signal ?? AbortSignal.timeout(10000),
   })
@@ -985,11 +986,14 @@ async function mapWithLimit(items, limit, fn) {
   await Promise.all(workers)
 }
 
-// 换到新的面板会话后，把新令牌写回账号。写不进去也不影响本次签到。
-async function persistPanelSession(input, auth, renewed, providerId) {
+// 换到新的面板会话后，合并宿主锁内的最新账号；OpenMinds 还核对身份。
+async function persistPanelSession(input, auth, renewed, providerId, { identity, locked = false } = {}) {
   try {
     const persist = async latest => {
       const current = latest && typeof latest === "object" ? latest : auth
+      if (identity && !panelIdentityMatches(current, identity)) return false
+      const externalId = panelIdentityId(identity)
+      const metadata = { ...(current?.metadata ?? {}), ...(externalId ? { externalId } : {}) }
       const body =
         current?.type === "oauth"
           ? {
@@ -999,33 +1003,88 @@ async function persistPanelSession(input, auth, renewed, providerId) {
               expires: renewed.expiresAt,
               panelToken: renewed.accessToken,
               accountId: emailOf(current),
-              metadata: {
-                ...(current?.metadata ?? {}),
-                panelToken: renewed.accessToken,
-                refreshToken: renewed.refreshToken,
-              },
+              metadata: { ...metadata, panelToken: renewed.accessToken, refreshToken: renewed.refreshToken },
             }
           : {
               type: "api",
               key: apiKeyOf(current),
               ...(current?.accountId ? { accountId: current.accountId } : {}),
-              metadata: {
-                ...(current?.metadata ?? {}),
-                accessToken: renewed.accessToken,
-                refreshToken: renewed.refreshToken,
-              },
+              metadata: { ...metadata, accessToken: renewed.accessToken, refreshToken: renewed.refreshToken },
             }
       await input?.client?.auth?.set?.({ path: { id: providerId }, body })
+      return true
     }
     const authClient = input?.client?.auth
-    if (typeof authClient?.lock === "function") {
-      await authClient.lock({ path: { id: providerId } }, persist)
-    } else {
-      await persist(auth)
+    if (!locked && typeof authClient?.lock === "function") {
+      return await authClient.lock({ path: { id: providerId } }, persist)
     }
+    return await persist(auth)
   } catch {
-    // 忽略
+    return false
   }
+}
+
+function panelIdentityEmail(data) {
+  const email = data?.email ?? data?.user?.email
+  return typeof email === "string" && email.trim() ? email.trim().toLowerCase() : ""
+}
+
+function panelIdentityId(data) {
+  const value = data?.id ?? data?.user_id ?? data?.user?.id
+  if (value === undefined || value === null || value === "") return ""
+  return String(value)
+}
+
+function panelAccountIdentity(auth) {
+  return {
+    email: String(emailOf(auth) ?? "").trim().toLowerCase(),
+    id: String(auth?.metadata?.externalId ?? auth?.metadata?.userId ?? auth?.metadata?.user_id ?? "").trim(),
+  }
+}
+
+function panelIdentityMatches(auth, data) {
+  const expected = panelAccountIdentity(auth)
+  const actualEmail = panelIdentityEmail(data)
+  const actualId = panelIdentityId(data)
+  if (!expected.email && !expected.id) return false
+  if (expected.email && actualEmail !== expected.email) return false
+  if (expected.id && actualId !== expected.id) return false
+  return true
+}
+
+async function verifyPanelIdentity(panelBase, auth, token, ua, signal) {
+  try {
+    const result = await panelRequest(panelBase, "/auth/me", { token, ua, signal })
+    if (!panelSucceeded(result) || !panelIdentityMatches(auth, result.data)) return null
+    return result.data
+  } catch {
+    return null
+  }
+}
+
+// Every OpenMinds renewal entry point uses the same identity check. Refresh-token
+// rotation and persistence share the host lock, so another process's new session
+// is used rather than rotating an already-spent refresh token.
+async function renewOpenmindsSession(input, auth, panelBase, ua, providerId, { signal, persist = true } = {}) {
+  const expected = panelAccountIdentity(auth)
+  if (!expected.email && !expected.id) return null
+  const renew = async current => {
+    if (!current || !panelIdentityMatches(auth, panelAccountIdentity(current))) return null
+    const currentToken = panelTokenOf(current)
+    const session = currentToken && currentToken !== panelTokenOf(auth)
+      ? { accessToken: currentToken, refreshToken: refreshTokenOf(current), expiresAt: current.expires ?? 0 }
+      : await refreshPanelSession(panelBase, refreshTokenOf(current), ua, signal)
+    if (!session) return null
+    const identity = await verifyPanelIdentity(panelBase, current, session.accessToken, ua, signal)
+    if (!identity) return null
+    if (persist && !(await persistPanelSession(input, current, session, providerId, { identity, locked: true }))) return null
+    return { ...session, identity, auth: current }
+  }
+  const authClient = input?.client?.auth
+  if (typeof authClient?.lock === "function") {
+    return authClient.lock({ path: { id: providerId } }, renew)
+  }
+  return renew(auth)
 }
 
 // 浏览器登录：起一个浏览器窗口，用户正常登录，插件用 CDP 取回面板令牌。
@@ -1178,9 +1237,11 @@ async function readPanelUsageWindows(input, auth, panelBase, ua, site, providerI
     read("/user/profile", token),
   ])
   if (profile?.status === 401 && !signal.aborted) {
-    const renewed = await refreshPanelSession(panelBase, refreshTokenOf(auth), ua, signal)
+    const renewed = site.id === "openminds"
+      ? await renewOpenmindsSession(input, auth, panelBase, ua, providerId, { signal })
+      : await refreshPanelSession(panelBase, refreshTokenOf(auth), ua, signal)
     if (renewed) {
-      await persistPanelSession(input, auth, renewed, providerId)
+      if (site.id !== "openminds") await persistPanelSession(input, auth, renewed, providerId)
       const [nextCheckin, nextProfile] = await Promise.all([
         checkin?.ok ? checkin : readCheckin(renewed.accessToken),
         read("/user/profile", renewed.accessToken),
@@ -1431,8 +1492,6 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
 
   async function checkinOpenminds(auth, signal) {
     let token = String(panelTokenOf(auth) ?? "").trim()
-    const refreshToken = String(refreshTokenOf(auth) ?? "").trim()
-    const expectedEmail = String(emailOf(auth) ?? "").trim().toLowerCase()
     if (!token) {
       return { outcome: "ineligible", message: "该 OpenMinds 账号没有网页会话令牌，无法每日领取" }
     }
@@ -1440,22 +1499,13 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
     const ua = pickUserAgent(null, userAgent)
     let renewed = false
     const readIdentity = token => panelRequest(panelBase, "/auth/me", { token, ua, signal })
-    const matchesIdentity = data => {
-      if (!expectedEmail) return true
-      const actual = typeof data?.email === "string" ? data.email.trim().toLowerCase() : ""
-      return Boolean(actual) && actual === expectedEmail
-    }
+    const matchesIdentity = data => panelIdentityMatches(auth, data)
     const renew = async () => {
       if (renewed) return false
-      const session = await refreshPanelSession(panelBase, refreshToken, ua, signal)
+      const session = await renewOpenmindsSession(input, auth, panelBase, ua, providerId, { signal })
       if (!session) return false
-      let identity
-      try { identity = await readIdentity(session.accessToken) }
-      catch { return false }
-      if (!panelSucceeded(identity) || !matchesIdentity(identity.data)) return false
       token = session.accessToken
       renewed = true
-      await persistPanelSession(input, auth, session, providerId)
       return true
     }
     const identityFailure = identity => {
@@ -1471,7 +1521,6 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
     let failedIdentity = identityFailure(identity)
     if (identity?.status === 401) {
       if (!(await renew())) return { outcome: "failed", message: "OpenMinds 网页会话已过期，且无法安全续期；请重新登录" }
-      identity = { ok: true, code: 0, data: { email: expectedEmail } }
     } else if (failedIdentity) {
       return { outcome: "failed", message: failedIdentity }
     }
@@ -1502,7 +1551,9 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
 
     let claim
     try {
-      claim = await panelApiRequest(panelBase, site.checkin.claimPath, { method: "POST", token, ua, signal })
+      claim = await panelApiRequest(panelBase, site.checkin.claimPath, {
+        method: "POST", token, ua, signal, redirect: "error",
+      })
     } catch {
       // The POST may have reached the site. Resolve its outcome only with a read.
     }
@@ -2079,17 +2130,21 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
       async refresh(auth) {
         const refreshToken = refreshTokenOf(auth)
         if (!refreshToken) return {}
-        const renewed = await refreshPanelSession(
-          panelBase,
-          refreshToken,
-          pickUserAgent(null, userAgent),
-        )
+        const ua = pickUserAgent(null, userAgent)
+        const renewed = site.id === "openminds"
+          ? await renewOpenmindsSession(input, auth, panelBase, ua, providerId, { persist: false })
+          : await refreshPanelSession(panelBase, refreshToken, ua)
         if (!renewed) return {}
+        const current = renewed.auth ?? auth
         return {
-          access: apiKeyOf(auth),
+          access: apiKeyOf(current),
           refresh: renewed.refreshToken,
           expires: renewed.expiresAt,
           panelToken: renewed.accessToken,
+          ...(renewed.identity ? {
+            accountId: emailOf(current),
+            metadata: { ...(current?.metadata ?? {}), externalId: panelIdentityId(renewed.identity) },
+          } : {}),
         }
       },
       async loader(getAuth) {
@@ -2525,9 +2580,10 @@ function withSiteMetadata(plugin, site) {
         if (!renewed.access) return renewed
         return {
           ...renewed,
-          accountId: emailOf(auth),
+          accountId: renewed.accountId ?? emailOf(auth),
           metadata: {
             ...(auth?.metadata ?? {}),
+            ...(renewed.metadata ?? {}),
             site: site.id,
             panelToken: renewed.panelToken,
             refreshToken: renewed.refresh,
