@@ -6,10 +6,11 @@ import { AjaxwsPlugin } from '../index.mjs';
 
 const PANEL_TOKEN = 'fixture-ajaxws-panel-token';
 const MODEL_KEY = 'fixture-ajaxws-model-key';
+const DISCOVERED_KEY = 'fixture-discovered-model-key';
 
 async function fixture(t, initial = {}) {
   const state = {
-    requests: [], enabled: true, done: false, quota: 3750000, profileId: 51,
+    requests: [], enabled: true, done: false, quota: 3750000, profileId: 51, tokens: [], tokenKeys: {},
     status: { quota_per_unit: 250000, quota_display_type: 'USD', checkin_enabled: true },
     auth: { type: 'oauth', access: MODEL_KEY, refresh: '', expires: 0,
       panelToken: PANEL_TOKEN, key: MODEL_KEY,
@@ -18,8 +19,9 @@ async function fixture(t, initial = {}) {
   };
   const server = createServer(async (request, response) => {
     for await (const _chunk of request) { /* consume request body */ }
-    const path = new URL(request.url, 'http://localhost').pathname;
-    state.requests.push({ path, method: request.method, authorization: request.headers.authorization });
+    const url = new URL(request.url, 'http://localhost');
+    const path = url.pathname;
+    state.requests.push({ path, search: url.search, method: request.method, authorization: request.headers.authorization });
     const json = (value, status = 200) => {
       response.writeHead(status, { 'content-type': 'application/json' });
       response.end(JSON.stringify(value));
@@ -29,6 +31,17 @@ async function fixture(t, initial = {}) {
     } }, 403);
     if (path === '/api/user/self') return json({ success: true,
       data: { id: state.profileId, username: 'ajaxws-fixture', quota: state.quota, used_quota: 250000 } });
+    if (path === '/api/token/') {
+      if (state.tokenStatus) return json({ success: false }, state.tokenStatus);
+      const size = state.tokenPageSize ?? Number(url.searchParams.get('size'));
+      const offset = (Number(url.searchParams.get('p')) - 1) * size;
+      const items = state.tokens.slice(offset, offset + size);
+      return json({ success: true, data: state.tokenListArray ? items : {
+        items, ...(state.tokenListNoTotal ? {} : { total: state.tokens.length }), page_size: size,
+      } });
+    }
+    const tokenId = /^\/api\/token\/(\d+)$/.exec(path)?.[1];
+    if (tokenId) return json({ success: true, data: { key: state.tokenKeys[tokenId] ?? '' } });
     if (path === '/api/status') return json({ success: true, data: state.status });
     if (path === '/api/user/checkin' && request.method === 'GET') return json({ success: true,
       data: { enabled: state.enabled, stats: state.malformed ? {} : { checked_in_today: state.done } } });
@@ -106,7 +119,133 @@ test('AjaxWS existing panel-token compatibility and combined login retain panel 
     assert.equal(result.accountId, '51');
     assert.equal(result.metadata.checkinOnly, !apiKey);
   }
-  assert.ok(f.state.requests.every(request => request.path === '/api/user/self'));
+  assert.deepEqual(f.state.requests.map(request => request.path), ['/api/user/self', '/api/token/', '/api/user/self']);
+});
+
+test('AjaxWS discovers an existing default model key during panel login without using a masked list key', async t => {
+  const f = await fixture(t, { tokens: [
+    { id: 1, status: 2, group: 'default', key: 'masked***' },
+    { id: 2, status: 1, group: 'premium', key: 'masked***' },
+    { id: 3, status: 1, group: 'default', key: 'masked***', expired_time: -1 },
+    { id: 4, status: 1, group: 'default', key: 'masked***', expired_time: 1 },
+  ], tokenKeys: { 2: 'fixture-premium-key', 3: DISCOVERED_KEY } });
+  const result = await f.plugin.auth.methods.find(method => method.id === 'session').authorize({ accessToken: PANEL_TOKEN });
+  assert.equal(result.type, 'success');
+  assert.equal(result.key, DISCOVERED_KEY);
+  assert.equal(result.access, DISCOVERED_KEY);
+  assert.equal(result.panelToken, PANEL_TOKEN);
+  assert.equal(result.metadata.checkinOnly, false);
+  assert.deepEqual(f.state.requests.map(request => request.path), ['/api/user/self', '/api/token/', '/api/token/3']);
+  assert.ok(f.state.requests.every(request => request.authorization === `Bearer ${PANEL_TOKEN}`));
+});
+
+test('AjaxWS upgrades an existing panel account for model catalog and loader and saves the discovered key', async t => {
+  const f = await fixture(t, { tokens: [{ id: 3, status: 1, group: 'default', key: 'masked***' }],
+    tokenKeys: { 3: DISCOVERED_KEY }, done: true });
+  delete f.state.auth.key;
+  f.state.auth.access = PANEL_TOKEN;
+  f.state.auth.refresh = 'fixture-existing-refresh';
+  f.state.auth.metadata.checkinOnly = true;
+  f.state.auth.metadata.ajaxwsCheckin = { day: '2026-12-09', result: { outcome: 'done' } };
+  const catalog = await f.plugin.provider.models({}, { auth: await f.getAuth() });
+  assert.deepEqual(Object.keys(catalog), ['gpt-fixture']);
+  assert.equal(f.state.auth.key, DISCOVERED_KEY);
+  assert.equal(f.state.auth.access, DISCOVERED_KEY);
+  assert.equal(f.state.auth.refresh, 'fixture-existing-refresh');
+  assert.equal(f.state.auth.panelToken, PANEL_TOKEN);
+  assert.equal(f.state.auth.metadata.checkinOnly, false);
+  assert.equal(f.state.auth.metadata.ajaxwsCheckin.day, '2026-12-09');
+  const loader = await f.plugin.auth.loader(f.getAuth);
+  assert.equal(loader.apiKey, DISCOVERED_KEY);
+  const response = await loader.fetch(`${f.origin}/v1/responses`, { method: 'POST', body: '{}' });
+  assert.equal((await response.json()).id, 'fixture-response');
+  assert.deepEqual(f.state.requests.map(request => request.path), ['/api/token/', '/api/token/3', '/v1/models', '/v1/responses']);
+  assert.ok(f.state.requests.every(request => request.authorization ===
+    `Bearer ${request.path.startsWith('/api/') ? PANEL_TOKEN : DISCOVERED_KEY}`));
+});
+
+test('AjaxWS upgrades a panel account directly through the loader without requiring catalog refresh', async t => {
+  const f = await fixture(t, { tokens: [{ id: 7, status: 1, group: 'default' }], tokenKeys: { 7: DISCOVERED_KEY } });
+  delete f.state.auth.key;
+  f.state.auth.access = PANEL_TOKEN;
+  const loader = await f.plugin.auth.loader(f.getAuth);
+  assert.equal(loader.apiKey, DISCOVERED_KEY);
+  await loader.fetch(`${f.origin}/v1/responses`, { method: 'POST' });
+  assert.equal(f.state.auth.key, DISCOVERED_KEY);
+  assert.deepEqual(f.state.requests.map(request => request.path), ['/api/token/', '/api/token/7', '/v1/responses']);
+});
+
+test('AjaxWS model-key discovery keeps a key added by another caller before the account lock', async t => {
+  const f = await fixture(t);
+  const stale = await f.getAuth();
+  delete stale.key;
+  stale.access = PANEL_TOKEN;
+  assert.deepEqual(Object.keys(await f.plugin.provider.models({}, { auth: stale })), ['gpt-fixture']);
+  assert.equal(f.state.auth.key, MODEL_KEY);
+  assert.deepEqual(f.state.requests.map(request => request.path), ['/v1/models']);
+  assert.equal(f.state.requests[0].authorization, `Bearer ${MODEL_KEY}`);
+});
+
+test('AjaxWS discovers usable keys across paginated token lists and skips masked or empty details', async t => {
+  const f = await fixture(t, { tokenPageSize: 2, tokens: [
+    { id: 1, status: 2, group: 'default' }, { id: 2, status: 1, group: 'premium' },
+    { id: 3, status: 1, group: 'default', expired_time: 1 }, { id: 4, status: 1, group: 'default' },
+    { id: 5, status: 1, group: 'default' }, { id: 6, status: 1, group: 'default' },
+  ], tokenKeys: { 2: 'fixture-premium-key', 4: 'masked***', 5: '', 6: DISCOVERED_KEY } });
+  const result = await f.plugin.auth.methods.find(method => method.id === 'session').authorize({ accessToken: PANEL_TOKEN });
+  assert.equal(result.key, DISCOVERED_KEY);
+  assert.equal(f.state.requests.filter(request => request.path === '/api/token/').length, 3);
+  assert.deepEqual(f.state.requests.filter(request => /^\/api\/token\/\d+$/.test(request.path)).map(request => request.path),
+    ['/api/token/4', '/api/token/5', '/api/token/6']);
+});
+
+for (const tokenListArray of [true, false]) {
+  test(`AjaxWS discovers a usable key from later ${tokenListArray ? 'array' : 'items'} pages without a total`, async t => {
+    const f = await fixture(t, { tokenListArray, tokenListNoTotal: true, tokens: [
+      ...Array.from({ length: 100 }, (_, index) => ({ id: index + 1, status: 2, group: 'default' })),
+      { id: 101, status: 1, group: 'default' },
+    ], tokenKeys: { 101: DISCOVERED_KEY } });
+    const result = await f.plugin.auth.methods.find(method => method.id === 'session').authorize({ accessToken: PANEL_TOKEN });
+    assert.equal(result.type, 'success');
+    assert.equal(result.key, DISCOVERED_KEY);
+    assert.equal(result.metadata.checkinOnly, false);
+    assert.deepEqual(f.state.requests.filter(request => request.path === '/api/token/').map(request => request.search),
+      ['?p=1&size=100', '?p=2&size=100']);
+    assert.deepEqual(f.state.requests.filter(request => /^\/api\/token\/\d+$/.test(request.path)).map(request => request.path),
+      ['/api/token/101']);
+  });
+}
+
+test('AjaxWS prefers a default token on a later array page over an earlier non-default token', async t => {
+  const f = await fixture(t, { tokenListArray: true, tokens: [
+    { id: 1, status: 1, group: 'premium' },
+    ...Array.from({ length: 99 }, (_, index) => ({ id: index + 2, status: 2, group: 'default' })),
+    { id: 101, status: 1, group: 'default' },
+  ], tokenKeys: { 1: 'fixture-premium-key', 101: DISCOVERED_KEY } });
+  const result = await f.plugin.auth.methods.find(method => method.id === 'session').authorize({ accessToken: PANEL_TOKEN });
+  assert.equal(result.key, DISCOVERED_KEY);
+  assert.deepEqual(f.state.requests.map(request => request.path),
+    ['/api/user/self', '/api/token/', '/api/token/', '/api/token/101']);
+});
+
+test('AjaxWS completes discovery on an empty final array page after a full page without usable tokens', async t => {
+  const f = await fixture(t, { tokenListArray: true,
+    tokens: Array.from({ length: 100 }, (_, index) => ({ id: index + 1, status: 2, group: 'default' })) });
+  const result = await f.plugin.auth.methods.find(method => method.id === 'session').authorize({ accessToken: PANEL_TOKEN });
+  assert.equal(result.type, 'success');
+  assert.equal(result.key, undefined);
+  assert.match(result.metadata.ajaxwsModelError, /没有可用.*API/);
+  assert.deepEqual(f.state.requests.filter(request => request.path === '/api/token/').map(request => request.search),
+    ['?p=1&size=100', '?p=2&size=100']);
+});
+
+test('AjaxWS discovers an unmasked non-default key when no usable default token exists', async t => {
+  const f = await fixture(t, { tokenListArray: true, tokens: [
+    { id: 1, status: 1, group: 'default' }, { id: 2, status: 1, group: 'premium' },
+  ], tokenKeys: { 1: 'partial…key', 2: DISCOVERED_KEY } });
+  const result = await f.plugin.auth.methods.find(method => method.id === 'session').authorize({ accessToken: PANEL_TOKEN });
+  assert.equal(result.key, DISCOVERED_KEY);
+  assert.deepEqual(f.state.requests.map(request => request.path), ['/api/user/self', '/api/token/', '/api/token/1', '/api/token/2']);
 });
 
 test('AjaxWS rejects invalid input and accepts model-only login without calling the site', async t => {
@@ -130,16 +269,20 @@ test('AjaxWS model-only accounts never use a model key for panel requests', asyn
   assert.equal(f.state.requests[0].authorization, `Bearer ${MODEL_KEY}`);
 });
 
-test('AjaxWS panel-only accounts cannot forward their access token to the model API', async t => {
+test('AjaxWS panel-only accounts without API tokens keep balance access and explain the missing model key', async t => {
   const f = await fixture(t);
   delete f.state.auth.key;
   f.state.auth.access = PANEL_TOKEN;
   f.state.auth.metadata.checkinOnly = true;
-  assert.deepEqual(await f.plugin.provider.models({}, { auth: await f.getAuth() }), {});
+  await assert.rejects(f.plugin.provider.models({}, { auth: await f.getAuth() }), /没有可用.*API/);
   const loader = await f.plugin.auth.loader(f.getAuth);
   assert.equal(loader.apiKey, '');
   await assert.rejects(loader.fetch(`${f.origin}/v1/responses`, { method: 'POST' }), /模型 API Key/);
-  assert.equal(f.state.requests.length, 0);
+  const usage = await f.plugin.auth.usage(f.getAuth);
+  assert.equal(usage.balance, '15.00 USD');
+  assert.match(usage.windows.find(window => window.name === '模型目录').display, /创建.*Token/);
+  assert.ok(f.state.requests.every(request => !request.path.startsWith('/v1/')));
+  assert.equal(f.posts().length, 0);
 });
 
 test('AjaxWS reads balance and checkin state with the panel token, without submitting a checkin', async t => {

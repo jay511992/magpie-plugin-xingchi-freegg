@@ -4,6 +4,7 @@ import { openBrowserSession } from './browser.mjs';
 const ORIGIN = 'https://ai.ajaxws.xyz';
 const CHECKIN_PATH = '/api/user/checkin';
 const CYBER_MESSAGE = 'cyber_policy: 请求已终止，等待用户明确指示。';
+const NO_MODEL_KEY = 'AjaxWS 账号没有可用模型 API Key；请在网站创建 API Token，或选择“AjaxWS 模型 API Key”添加已有 Key';
 
 class SiteError extends Error {
   constructor(code, message) {
@@ -125,7 +126,7 @@ export async function createAjaxwsPlugin(input = {}, options = {}, dependencies 
   const attempts = new Map();
   const stoppedAccounts = new Set();
 
-  async function callJson(path, { token, method = 'GET', signal } = {}) {
+  async function callJson(path, { token, method = 'GET', signal, allowArray = false } = {}) {
     let response;
     try {
       response = await fetchImpl(new URL(path, `${site.panel}/`), {
@@ -151,8 +152,44 @@ export async function createAjaxwsPlugin(input = {}, options = {}, dependencies 
       if (/check-in feature is not enabled|签到功能未启用/i.test(message)) throw new SiteError('inactive', '站点当前未开启签到');
       throw new SiteError('request_failed', 'AjaxWS 请求失败，已停止');
     }
-    if (!record(body.data)) throw new SiteError('invalid_response', 'AjaxWS 响应格式异常');
+    if (!record(body.data) && !(allowArray && Array.isArray(body.data))) {
+      throw new SiteError('invalid_response', 'AjaxWS 响应格式异常');
+    }
     return body.data;
+  }
+
+  async function discoverModelKey(token, signal) {
+    const tokens = [];
+    const pageSize = 100;
+    for (let page = 1; ; page++) {
+      const data = await callJson(`/api/token/?p=${page}&size=${pageSize}`, { token, signal, allowArray: true });
+      const items = Array.isArray(data) ? data : data.items;
+      const total = record(data) && data.total !== undefined ? numeric(data.total) : undefined;
+      if (!Array.isArray(items) || items.some(item => !record(item)) ||
+        (total !== undefined && (!Number.isSafeInteger(total) || total < 0))) {
+        throw new SiteError('invalid_response', 'AjaxWS API Token 列表格式异常');
+      }
+      tokens.push(...items);
+      if (total === undefined) {
+        if (items.length < pageSize) break;
+      } else {
+        if (tokens.length >= total) break;
+        if (!items.length) throw new SiteError('invalid_response', 'AjaxWS API Token 列表不完整');
+      }
+    }
+    const now = Date.now() / 1000;
+    const available = tokens.filter(item => item.status === 1 && Number.isSafeInteger(numeric(item.id)) && numeric(item.id) > 0 &&
+      (item.expired_time === undefined || numeric(item.expired_time) === -1 || numeric(item.expired_time) > now));
+    available.sort((a, b) => Number(b.group === 'default') - Number(a.group === 'default'));
+    for (const item of available) {
+      // 列表 Key 可能被遮罩；只采纳同一账号详情接口返回的完整 Key。
+      const detail = await callJson(`/api/token/${numeric(item.id)}`, { token, signal });
+      const key = typeof detail.key === 'string' ? detail.key.trim() : '';
+      if (!key || /[*…]|\.{3}/.test(key)) continue;
+      try { return tokenInput(key, 'AjaxWS 模型 API Key'); }
+      catch { /* 无效详情不作为模型凭据，继续检查其他启用 Token。 */ }
+    }
+    return undefined;
   }
 
   async function readModels(key, signal) {
@@ -188,6 +225,20 @@ export async function createAjaxwsPlugin(input = {}, options = {}, dependencies 
     ...(error.code === 'cyber_policy' ? { err_type: 'cyber_policy' } : {}),
   });
 
+  async function completeModelAuth(auth, signal) {
+    if (modelKey(auth) || !panelToken(auth)) return auth;
+    let key;
+    let error = NO_MODEL_KEY;
+    try { key = await discoverModelKey(panelToken(auth), signal); }
+    catch (cause) {
+      if (cause.code === 'cyber_policy' || cause.code === 'cancelled' || signal?.aborted) throw cause;
+      // 模型 Key 是面板会话的补充；发现失败不能丢掉已轮换的登录 Cookie。
+      error = `AjaxWS 模型 API Key 读取失败：${cause instanceof SiteError ? cause.message : '请求未确认，已停止'}`;
+    }
+    return { ...auth, ...(key ? { key, access: key } : {}),
+      metadata: { ...auth.metadata, checkinOnly: !key, ajaxwsModelError: key ? undefined : error } };
+  }
+
   async function withAccountLock(auth, work) {
     if (typeof input.client?.auth?.lock !== 'function') {
       throw new SiteError('state_failed', '当前 Magpie 无法锁定 AjaxWS 账号，操作已停止，请更新 Magpie');
@@ -204,12 +255,25 @@ export async function createAjaxwsPlugin(input = {}, options = {}, dependencies 
     return result;
   }
 
-  async function saveMetadata(auth, metadata) {
+  async function saveAuth(auth, update) {
     if (typeof input.client?.auth?.set !== 'function') throw new SiteError('state_failed', 'AjaxWS 账号状态无法保存，操作已停止');
-    await input.client.auth.set({ path: { id: 'ajaxws' }, body: {
-      ...auth, metadata: { ...auth.metadata, ...metadata },
-    } });
-    auth.metadata = { ...auth.metadata, ...metadata };
+    const next = { ...auth, ...update, metadata: { ...auth.metadata, ...update.metadata } };
+    await input.client.auth.set({ path: { id: 'ajaxws' }, body: next });
+    Object.assign(auth, next);
+  }
+
+  async function saveMetadata(auth, metadata) {
+    await saveAuth(auth, { metadata });
+  }
+
+  async function resolveModelKey(auth, signal) {
+    if (modelKey(auth) || !panelToken(auth)) return modelKey(auth);
+    return withAccountLock(auth, async current => {
+      if (stopped(current)) throw new SiteError('cyber_policy', CYBER_MESSAGE);
+      if (!modelKey(current)) await saveAuth(current, await completeModelAuth(current, signal));
+      Object.assign(auth, current);
+      return modelKey(current);
+    });
   }
 
   async function rememberStop(auth, locked = false) {
@@ -245,12 +309,12 @@ export async function createAjaxwsPlugin(input = {}, options = {}, dependencies 
     // 用户重新登录是显式恢复操作，不沿用先前 cyber 停止状态。
     attempts.delete(identity.externalId);
     stoppedAccounts.delete(`panel:${identity.externalId}`);
-    return {
+    return completeModelAuth({
       // 宿主的 API 保存分支只保留 key/metadata；使用 OAuth 保存分支保留 panelToken。
       type: 'success', access: key ?? token, refresh: '', expires: 0,
       ...(key ? { key } : {}), panelToken: token, accountId: identity.externalId,
       metadata: { externalId: identity.externalId, identityLabel: identity.label, checkinOnly: !key },
-    };
+    }, signal);
   }
 
   async function refreshSession(auth, signal) {
@@ -295,10 +359,10 @@ export async function createAjaxwsPlugin(input = {}, options = {}, dependencies 
     const rotated = cookies.map(value => /^new_api_refresh=([^;]*)/.exec(value.trim())?.[1]).find(Boolean);
     if (!rotated) throw new SiteError('invalid_response', 'AjaxWS 未返回更新后的登录会话，请重新登录');
     const token = tokenInput(data.access_token, 'AjaxWS 网页会话');
-    return { access: modelKey(auth) ?? token, panelToken: token, refresh: tokenInput(rotated, 'AjaxWS 登录会话'), expires,
+    return completeModelAuth({ access: modelKey(auth) ?? token, panelToken: token, refresh: tokenInput(rotated, 'AjaxWS 登录会话'), expires,
       ...(modelKey(auth) ? { key: modelKey(auth) } : {}), accountId: identity.externalId,
       metadata: { ...auth.metadata, externalId: identity.externalId, identityLabel: identity.label,
-        ajaxwsSessionId: session.sid, checkinOnly: !modelKey(auth) } };
+        ajaxwsSessionId: session.sid, checkinOnly: !modelKey(auth) } }, signal);
   }
 
   async function browserAuthorize(values, { signal } = {}) {
@@ -325,7 +389,7 @@ export async function createAjaxwsPlugin(input = {}, options = {}, dependencies 
       })?.value;
     };
     return { url: '', method: 'auto', opened: true,
-      instructions: '在刚打开的 AjaxWS 浏览器窗口完成 GitHub 或账号登录。插件将保存会话，用于余额与每日签到；验证码需人工完成。',
+      instructions: '在刚打开的 AjaxWS 浏览器窗口完成 GitHub 或账号登录。插件将保存会话并读取已有模型 API Key，用于模型、余额与每日签到；验证码需人工完成。',
       async callback(_code, options = {}) {
         const currentSignal = options.signal && signal ? AbortSignal.any([options.signal, signal]) : options.signal ?? signal;
         currentSignal?.addEventListener('abort', abort, { once: true });
@@ -388,6 +452,9 @@ export async function createAjaxwsPlugin(input = {}, options = {}, dependencies 
         }
       }
       windows.push({ name: '每日签到', display: checkin, aside: true });
+      if (!modelKey(auth) && auth.metadata?.ajaxwsModelError) {
+        windows.push({ name: '模型目录', display: auth.metadata.ajaxwsModelError, aside: true });
+      }
       return { user: identity.label, plan: 'AjaxWS', balance: display.format(balance), windows };
     } catch (error) {
       if (error.code === 'cyber_policy') error = await rememberStop(auth, locked);
@@ -500,7 +567,7 @@ export async function createAjaxwsPlugin(input = {}, options = {}, dependencies 
       methods: [
         {
           id: 'browser', type: 'oauth', label: 'AjaxWS 浏览器登录（余额与每日签到）',
-          prompts: [{ type: 'password', key: 'apiKey', message: '模型 API Key（可选，仅查余额和签到可留空）' }],
+          prompts: [{ type: 'password', key: 'apiKey', message: '模型 API Key（可选；留空自动读取账号已有 Key）' }],
           async authorize(values, options) {
             try { return await browserAuthorize(values, options); }
             catch (error) { return { type: 'failed', error: error instanceof SiteError ? error.message
@@ -511,7 +578,7 @@ export async function createAjaxwsPlugin(input = {}, options = {}, dependencies 
           id: 'session', type: 'api', label: 'AjaxWS 已有面板令牌（兼容方式）',
           prompts: [
             { type: 'password', key: 'accessToken', message: '已有面板访问令牌；没有令牌请改用浏览器登录' },
-            { type: 'password', key: 'apiKey', message: '模型 API Key（可选，同一账号需要调用模型时填写）' },
+            { type: 'password', key: 'apiKey', message: '模型 API Key（可选；留空自动读取账号已有 Key）' },
           ],
           async authorize(values, { signal } = {}) {
             try { return await authorize(values, signal); }
@@ -545,6 +612,13 @@ export async function createAjaxwsPlugin(input = {}, options = {}, dependencies 
       },
       async loader(getAuth) {
         const initial = await getAuth();
+        if (!stopped(initial)) {
+          try { await resolveModelKey(initial); }
+          catch (error) {
+            if (error.code === 'cyber_policy') throw await rememberStop(initial);
+            throw error;
+          }
+        }
         return {
           baseURL: site.baseUrl, apiKey: modelKey(initial) ?? '',
           async fetch(target, init = {}) {
@@ -556,7 +630,7 @@ export async function createAjaxwsPlugin(input = {}, options = {}, dependencies 
               throw new SiteError('invalid_target', '模型 API Key 只能发送到 AjaxWS 配置的同源模型接口');
             }
             const key = modelKey(auth);
-            if (!key) throw new SiteError('needs_login', 'AjaxWS 模型 API Key 已移除，请重新添加');
+            if (!key) throw new SiteError('needs_key', auth?.metadata?.ajaxwsModelError ?? NO_MODEL_KEY);
             const request = new Request(target instanceof Request ? target : url, init);
             const headers = new Headers(request.headers);
             for (const name of ['authorization', 'x-api-key', 'x-goog-api-key', 'cookie']) headers.delete(name);
@@ -575,10 +649,12 @@ export async function createAjaxwsPlugin(input = {}, options = {}, dependencies 
     provider: {
       id: 'ajaxws',
       async models(_provider, { auth, signal } = {}) {
-        if (!modelKey(auth)) return {};
         if (stopped(auth)) throw new SiteError('cyber_policy', CYBER_MESSAGE);
+        if (!modelKey(auth) && !panelToken(auth)) return {};
         try {
-          return Object.fromEntries((await readModels(modelKey(auth), signal)).map(model => [model.id, modelEntry(model, site.baseUrl)]));
+          const key = await resolveModelKey(auth, signal);
+          if (!key) throw new SiteError('needs_key', auth.metadata?.ajaxwsModelError ?? NO_MODEL_KEY);
+          return Object.fromEntries((await readModels(key, signal)).map(model => [model.id, modelEntry(model, site.baseUrl)]));
         } catch (error) {
           if (error.code === 'cyber_policy') throw await rememberStop(auth);
           throw error;

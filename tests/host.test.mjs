@@ -67,6 +67,7 @@ test('Magpie loads all ten providers and persists FreeGG, OpenMinds and AjaxWS t
         if (expired && authorization === token(1) && path.startsWith('/api/v1/')) return json({ code: 401 }, 401);
       }
       if (source === 'https://ai.ajaxws.xyz') {
+        if (path === '/api/token/') return json({ success: true, data: { items: [], total: 0 } });
         if (path === '/api/user/self') return json({ success: true, data: {
           id: authorization === token('ajaxws-panel') ? 61 : 62, username: 'ajaxws-fixture', quota: 3750000,
         } });

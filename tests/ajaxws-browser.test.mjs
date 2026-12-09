@@ -36,6 +36,16 @@ async function fixture(options = {}) {
       return browser;
     },
     async fetchImpl(url, init) {
+      const path = new URL(url).pathname;
+      if (path === '/api/token/' || path === '/api/token/7') {
+        assert.equal(init.headers.authorization, `Bearer ${panelToken}`);
+        assert.equal(init.headers.cookie, undefined);
+        calls.push({ method: path === '/api/token/' ? 'token-list' : 'token-key', init });
+        if (options.tokenStatus) return Response.json({ success: false }, { status: options.tokenStatus });
+        return Response.json({ success: true, data: path === '/api/token/'
+          ? { items: options.discoverKey ? [{ id: 7, status: 1, group: 'default', key: 'masked***' }] : [], total: options.discoverKey ? 1 : 0 }
+          : { key: modelKey } });
+      }
       assert.equal(new URL(url).href, 'https://ai.ajaxws.xyz/api/user/auth/refresh');
       calls.push({ method: 'refresh', init });
       assert.equal(closed, true, 'browser must close before rotating its refresh cookie');
@@ -71,6 +81,44 @@ test('AjaxWS browser login takes over a fresh session without a security access 
   assert.equal(request.headers.authorization, undefined);
 });
 
+test('AjaxWS browser login discovers the existing model key without asking the user to copy it', async () => {
+  const f = await fixture({ discoverKey: true });
+  const result = await (await f.method.authorize({})).callback();
+  assert.equal(result.type, 'success');
+  assert.equal(result.key, modelKey);
+  assert.equal(result.access, modelKey);
+  assert.equal(result.panelToken, panelToken);
+  assert.equal(result.refresh, 'fixture-rotated-cookie');
+  assert.equal(result.metadata.checkinOnly, false);
+  assert.deepEqual(f.calls.slice(-3).map(value => value.method), ['refresh', 'token-list', 'token-key']);
+});
+
+test('AjaxWS refresh discovers a missing model key and retains the newly rotated panel credentials', async () => {
+  const f = await fixture({ discoverKey: true });
+  await f.browser.close();
+  const result = await f.plugin.auth.refresh({ type: 'oauth', access: panelToken, panelToken, refresh: refreshCookie,
+    metadata: { externalId: '51', ajaxwsSessionId: 'fixture-session', checkinOnly: true } });
+  assert.equal(result.key, modelKey);
+  assert.equal(result.access, modelKey);
+  assert.equal(result.panelToken, panelToken);
+  assert.equal(result.refresh, 'fixture-rotated-cookie');
+  assert.equal(result.metadata.checkinOnly, false);
+});
+
+test('AjaxWS ordinary model-key discovery failure does not discard a rotated login session', async () => {
+  const f = await fixture({ tokenStatus: 500 });
+  await f.browser.close();
+  const result = await f.plugin.auth.refresh({ type: 'oauth', access: panelToken, panelToken, refresh: refreshCookie,
+    metadata: { externalId: '51', ajaxwsSessionId: 'fixture-session', checkinOnly: true } });
+  assert.equal(result.key, undefined);
+  assert.equal(result.panelToken, panelToken);
+  assert.equal(result.refresh, 'fixture-rotated-cookie');
+  assert.equal(result.metadata.checkinOnly, true);
+  assert.match(result.metadata.ajaxwsModelError, /模型.*读取失败/);
+  assert.equal(f.calls.filter(value => value.method === 'refresh').length, 1);
+  assert.equal(f.calls.filter(value => value.method === 'token-list').length, 1);
+});
+
 test('AjaxWS browser login rejects incomplete session bundles or missing rotated cookies', async () => {
   for (const options of [{ noCookie: true }, { bundle: { token_type: 'other' } },
     { bundle: { access_expires_at: 1 } }, { bundle: { user: { id: 0 } } },
@@ -93,7 +141,7 @@ test('AjaxWS browser login uses the final cookie after freezing and supports pan
   assert.equal(result.key, undefined);
   assert.equal(result.access, panelToken);
   assert.equal(result.metadata.checkinOnly, true);
-  assert.equal(f.calls.at(-1).init.headers.cookie, 'new_api_refresh=fixture-after-freeze');
+  assert.equal(f.calls.find(value => value.method === 'refresh').init.headers.cookie, 'new_api_refresh=fixture-after-freeze');
   assert.deepEqual(f.calls.find(value => value.method === 'Page.setWebLifecycleState').params, { state: 'frozen' });
 });
 

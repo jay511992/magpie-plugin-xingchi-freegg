@@ -9,12 +9,16 @@ assert.equal(typeof loadPlugin, 'function');
 
 const panelToken = 'fixture-panel-access';
 const modelKey = 'fixture-model-key';
-const state = { requests: [], claimed: true };
+const state = { requests: [], claimed: true, tokens: [
+  ...Array.from({ length: 100 }, (_, index) => ({ id: index + 1, status: 2, group: 'default' })),
+  { id: 101, status: 1, group: 'default', expired_time: -1, key: 'fixture-masked-***' },
+] };
 const server = createServer(async (request, response) => {
   for await (const _chunk of request) { /* consume request body */ }
-  const path = new URL(request.url, 'http://localhost').pathname;
-  state.requests.push({ method: request.method, path, authorization: request.headers.authorization });
-  if (path === '/api/user/self' || path === '/api/user/checkin') {
+  const url = new URL(request.url, 'http://localhost');
+  const path = url.pathname;
+  state.requests.push({ method: request.method, path, search: url.search, authorization: request.headers.authorization });
+  if (path === '/api/user/self' || path === '/api/user/checkin' || path.startsWith('/api/token/')) {
     assert.equal(request.headers.authorization, `Bearer ${panelToken}`);
     assert.equal(request.headers.cookie, undefined);
   }
@@ -35,6 +39,12 @@ const server = createServer(async (request, response) => {
       session: { sid: 'fixture-session', current: true, expires_at: Math.floor(Date.now() / 1000) + 86400 },
     } }, { 'set-cookie': 'new_api_refresh=fixture-next-cookie; Path=/api/user/auth; HttpOnly; SameSite=Strict' });
   }
+  if (path === '/api/token/') {
+    const size = Number(url.searchParams.get('size'));
+    const offset = (Number(url.searchParams.get('p')) - 1) * size;
+    return json({ success: true, data: state.tokens.slice(offset, offset + size) });
+  }
+  if (path === '/api/token/101') return json({ success: true, data: { key: modelKey } });
   if (path === '/api/user/self') return json({ success: true, data: { id: 51, username: 'package-smoke', quota: 3750000 } });
   if (path === '/api/status') return json({ success: true, data: { checkin_enabled: true, quota_per_unit: 250000 } });
   if (path === '/api/user/checkin' && request.method === 'GET') return json({ success: true,
@@ -71,11 +81,16 @@ try {
   const config = {};
   await plugin.config(config);
   assert.equal(config.provider.ajaxws.api, `${origin}/v1`);
-  const login = await plugin.auth.methods.find(method => method.type === 'oauth').authorize({ apiKey: modelKey });
+  const login = await plugin.auth.methods.find(method => method.type === 'oauth').authorize({});
   const auth = await login.callback();
   assert.equal(auth.type, 'success');
   assert.equal(auth.panelToken, panelToken);
   assert.equal(auth.refresh, 'fixture-next-cookie');
+  assert.equal(auth.key, modelKey);
+  assert.equal(auth.access, modelKey);
+  assert.equal(auth.metadata.checkinOnly, false);
+  assert.deepEqual(state.requests.filter(request => request.path === '/api/token/').map(request => request.search),
+    ['?p=1&size=100', '?p=2&size=100']);
   state.auth = auth;
   const getAuth = async () => structuredClone(state.auth);
   const usage = await plugin.auth.usage(getAuth);
@@ -83,11 +98,23 @@ try {
   assert.match(usage.windows.find(window => window.name === '每日签到').display, /今天已签到/);
   assert.equal((await plugin.auth.checkin(getAuth)).outcome, 'done');
   assert.deepEqual(Object.keys(await plugin.provider.models({}, { auth })), ['gpt-package-smoke']);
+
+  // 更新前保存的面板账号无需重登；目录刷新应持久化补齐模型 Key。
+  const legacy = { ...auth, access: panelToken, metadata: { ...auth.metadata, checkinOnly: true } };
+  delete legacy.key;
+  state.auth = structuredClone(legacy);
+  assert.deepEqual(Object.keys(await plugin.provider.models({}, { auth: legacy })), ['gpt-package-smoke']);
+  assert.equal(state.auth.key, modelKey);
+  assert.equal(state.auth.access, modelKey);
+  assert.equal(state.auth.metadata.checkinOnly, false);
+  assert.equal(state.auth.panelToken, panelToken);
+  assert.equal(state.auth.refresh, 'fixture-next-cookie');
+
   const loader = await plugin.auth.loader(getAuth);
   const reply = await loader.fetch(`${origin}/v1/responses`, { method: 'POST', body: '{}' });
   assert.equal((await reply.json()).id, 'package-smoke-response');
   assert.equal(state.requests.filter(request => request.method === 'POST' && request.path === '/api/user/checkin').length, 0);
-  console.log('AjaxWS package smoke passed: browser session refresh, balance, no-op daily claim, model catalog and request.');
+  console.log('AjaxWS package smoke passed: paginated key-free browser login, existing-account key persistence, balance, no-op daily claim, model catalog and request.');
 } finally {
   server.closeAllConnections();
   await new Promise(done => server.close(done));

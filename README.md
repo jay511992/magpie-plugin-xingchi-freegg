@@ -34,7 +34,7 @@ magpie plugin use magpie-plugin-xingchi-freegg xingchi
 | `openminds` | [OpenMinds](https://openminds.one) | 浏览器、API Key、网页令牌；新增每日领取 |
 | `freegg` | [FreeGG](https://freegg.app) | 长期只读令牌查询余额；独立模型 API Key |
 | `yonghe` | [雍和AI](https://a.12300.top/dashboard) | 浏览器、API Key、网页令牌；站点签到组件接口 |
-| `ajaxws` | [AjaxWS](https://ai.ajaxws.xyz/profile) | Chrome/Edge 浏览器登录查询余额及每日签到；模型 API Key 单独填写 |
+| `ajaxws` | [AjaxWS](https://ai.ajaxws.xyz/profile) | Chrome/Edge 浏览器登录，自动读取已有模型 Key、余额及每日签到 |
 
 登录命令为 `magpie plugin login <供应商 ID>`。模型前缀也是对应 ID，例如 `openminds/…`、`yonghe/…`。原七站和雍和AI 以邮箱区分同站多账号；早期保存在 `xingchi` 下、带有站点元数据的账号仍按原站点路由。
 
@@ -71,17 +71,19 @@ magpie plugin login yonghe
 magpie plugin login ajaxws
 ```
 
-登录时选择“AjaxWS 浏览器登录（余额与每日签到）”。需要同一账号调用模型时，先填写已有的模型 API Key；只查余额和签到可留空。插件随后打开独立 Chrome/Edge 窗口，请在该窗口完成 GitHub 或账号登录和验证码；登录完成后返回 Magpie，等待账号添加成功。未安装 Chrome/Edge 时，可设置 `XINGCHI_BROWSER` 指向浏览器可执行文件。
+登录时选择“AjaxWS 浏览器登录（余额与每日签到）”，模型 API Key 可留空。插件随后打开独立 Chrome/Edge 窗口，请在该窗口完成 GitHub 或账号登录和验证码；登录完成后返回 Magpie，等待账号添加成功。插件自动读取账号已有的启用、未过期 API Token，优先选择 `default` 分组，并从详情取得完整模型 Key；不会创建或修改 Token。需要指定某个 Key 时可手动填写，插件优先使用手填值。未安装 Chrome/Edge 时，可设置 `XINGCHI_BROWSER` 指向浏览器可执行文件。
+
+已登录但模型列表为空的账号，更新到 `0.14.2` 后刷新 AjaxWS 模型目录即可，无需重新登录。插件会补齐并保存已有模型 Key。账号没有可用 Token 或读取失败时，模型目录及余额视图会显示原因，余额与签到会话仍保留；可在网站创建 API Token 后再次刷新，或选择“AjaxWS 模型 API Key”添加已有 Key。
 
 只调用模型时，选择“AjaxWS 模型 API Key”。模型 Key 不用于查询面板余额或签到；网页会话也不会作为模型 Key。该站使用 New API 短期网页令牌和 HttpOnly 会话 Cookie；插件在刚打开的独立浏览器窗口接手会话，并用同源 refresh 接口自动续期。没有可创建安全访问令牌的入口，无需准备这类令牌；已有面板访问令牌的账号仍可用“AjaxWS 已有面板令牌（兼容方式）”登录。登录失败、会话被撤销或续期结果无法确认时，需要在 Magpie 对 AjaxWS 重新登录。
 
-模型前缀为 `ajaxws/…`，模型地址为 `https://ai.ajaxws.xyz/v1`。目录刷新只读取 `GET /v1/models`，不发送生成或工具能力探测请求。模型请求使用原始协议，不进行历史封装、轮次学习或 Codex 自动续接；凭据只发往配置的同源模型路径，不跟随重定向。
+模型前缀为 `ajaxws/…`，模型地址为 `https://ai.ajaxws.xyz/v1`。缺 Key 时先只读 `/api/token/` 列表及 `/api/token/{id}` 详情，再用模型 Key 读取 `GET /v1/models`，不发送生成或工具能力探测请求。模型请求使用原始协议，不进行历史封装、轮次学习或 Codex 自动续接；凭据只发往配置的同源模型路径，不跟随重定向。
 
 余额读取 `GET /api/user/self` 的 `quota`，按 `GET /api/status` 的 `quota_per_unit` 和币种设置换算。USD、CNY、自定义货币及原始额度显示保持与站点设置一致；无法确认换算信息时报告错误。
 
 在 Magpie 的 AjaxWS 账号设置里开启每日签到，并保持 Magpie 运行。每次签到先核对账号，再读 `GET /api/user/checkin` 的 `stats.checked_in_today`。已签或关闭时不提交；可领取时只发送一次 `POST /api/user/checkin`。余额刷新不触发签到。
 
-站点要求验证码时，自动签到会提示人工到网页完成。2026-12-09 读取站点设置为 `captcha_enabled=true`，当前每日领取需要人工完成验证码；签到开关启用、验证码关闭后才可自动领取。插件在提交前保存当天的去重状态，结果不明时只读确认，当天不再自动提交。奖励按余额的币种换算；结果不明时请先核对网站记录。
+站点要求验证码时，自动签到会提示人工到网页完成。2026-12-09 读取站点设置为 `captcha_enabled=true`，当时每日领取需要人工完成验证码；签到开关启用、验证码关闭后才可自动领取。插件在提交前保存当天的去重状态，结果不明时只读确认，当天不再自动提交。奖励按余额的币种换算；结果不明时请先核对网站记录。
 
 遇到明确的 `cyber_policy`，当前请求立即停止并上报该分类，不把重试建议交给调用方。模型、签到与余额查询共用保存的停止状态；需要恢复时，由用户确认后重新添加对应账号凭据。若停止状态无法保存，会提示关闭该账号，避免重启后自动继续。
 
@@ -154,7 +156,9 @@ Windows 打包脚本生成 npm TGZ、ZIP 和可安装目录，位置记录在 `d
 
 宿主测试自动发现本机 Magpie 的 Bun 和插件宿主，也可设置 `MAGPIE_BUN`、`MAGPIE_HOST`。它使用独立临时账号文件，网络仅连接本地 HTTP fixture；未安装宿主时该项会跳过。设置 `MAGPIE_PLUGIN_UNDER_TEST` 可检查解压后的打包目录或实际安装目录。测试记录放在系统临时目录，或 `MAGPIE_TEST_OUTPUT` 指定的目录。
 
-本次 `0.14.1` 验证仅执行 AjaxWS 定向用例和解压包 smoke，网络使用本地 fixture。定向用例覆盖浏览器登录、会话轮换与失效、取消、凭据分离、余额换算、并发签到、验证码和重复提交保护；命令排除 cyber 和耗时的结果不明用例，后者已有本轮修改前通过的记录。解压包 smoke 核对登录、余额、已签到时不提交、目录和模型请求。完整测试套件及宿主混合用例包含其他供应商和 cyber，本次不运行。真实 GitHub 账号登录、模型调用、领取到账和次日调度仍需在更新后的环境验收。
+`0.14.2` 的 AjaxWS 定向验证通过 35 个本地 fixture 用例，覆盖不手填 Key 的登录、旧账号自动补齐、Token 筛选与分页、会话轮换与失效、取消、凭据分离、余额换算、并发签到、验证码和重复提交保护。其中 4 个新增分页回归覆盖无 `total` 的数组与对象列表、后页 `default` 优先和空尾页。
+
+解压包 smoke 通过首 100 个 Token 不可用、后页才有可用 Key 的登录场景，并核对旧账号保存、余额、已签到时不提交、目录和模型请求。以上验证使用本地 fixture，不包含 cyber 场景。更新后的真实账号模型目录、模型调用、领取到账和次日调度仍需按下列 AjaxWS 清单验收。
 
 ### 真实环境验收清单
 
@@ -167,10 +171,11 @@ Windows 打包脚本生成 npm TGZ、ZIP 和可安装目录，位置记录在 `d
 - [ ] 网页会话过期后续期仍属于同一账号，模型 Key 保持正确；保持 Magpie 运行，核对次日调度。
 - [ ] 雍和AI 账号独立显示余额和签到状态；刷新模型目录不产生模型生成请求，余额刷新不提交签到。
 - [ ] 用户允许实际领取后，核对雍和AI 签到到账与当天再次签到的已领取状态；开启每日签到后核对次日调度。
-- [ ] AjaxWS 选择“浏览器登录”，在新窗口完成 GitHub 或账号登录，核对余额、币种和当天状态；不需要安全访问令牌。
+- [ ] 已有 AjaxWS 账号手动更新到 `0.14.2` 后刷新模型目录，确认自动出现 `ajaxws/…` 模型，余额、币种和当天状态仍正确。
+- [ ] 新增 AjaxWS 账号选择“浏览器登录”，模型 Key 留空，在新窗口完成 GitHub 或账号登录，确认自动读取已有 Token 并显示模型；不需要安全访问令牌。
 - [ ] AjaxWS 网页会话自动续期后仍属于同一账号，模型 Key 保持正确。
-- [ ] 当前 AjaxWS 验证码开启时显示人工处理；在网站完成签到后，Magpie 显示已签到。
+- [ ] AjaxWS 验证码开启时显示人工处理；在网站完成签到后，Magpie 显示已签到。
 - [ ] 站点关闭验证码并允许自动领取时，核对单次签到到账与当日去重；开启每日签到、保持 Magpie 运行后核对次日调度。
-- [ ] 使用本人 AjaxWS 模型 Key 读取目录并完成一次普通请求；本次验收不触发 cyber 场景。
+- [ ] 使用自动读取的本人 AjaxWS 模型 Key 完成一次普通请求；验收不触发 cyber 场景。
 
 来源与 MIT 许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 和 [LICENSE](LICENSE)。
