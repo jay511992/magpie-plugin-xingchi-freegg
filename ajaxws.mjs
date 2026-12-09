@@ -1,3 +1,6 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { openBrowserSession } from './browser.mjs';
+
 const ORIGIN = 'https://ai.ajaxws.xyz';
 const CHECKIN_PATH = '/api/user/checkin';
 const CYBER_MESSAGE = 'cyber_policy: 请求已终止，等待用户明确指示。';
@@ -66,7 +69,7 @@ function accountIdentity(profile) {
 function verifyIdentity(profile, auth) {
   const identity = accountIdentity(profile);
   if (!auth?.metadata?.externalId || identity.externalId !== auth.metadata.externalId) {
-    throw new SiteError('needs_login', 'AjaxWS 返回了另一个账号，请重新添加正确的面板访问令牌');
+    throw new SiteError('needs_login', 'AjaxWS 返回了另一个账号，请重新发起浏览器登录');
   }
   return identity;
 }
@@ -116,6 +119,7 @@ function dayKey() {
 export async function createAjaxwsPlugin(input = {}, options = {}, dependencies = {}) {
   const site = siteUrls(options);
   const fetchImpl = dependencies.fetchImpl ?? fetch;
+  const openBrowser = dependencies.openBrowserSession ?? openBrowserSession;
   const modelEntry = dependencies.modelEntry;
   const activeCheckins = new Map();
   const attempts = new Map();
@@ -136,12 +140,12 @@ export async function createAjaxwsPlugin(input = {}, options = {}, dependencies 
     let body;
     try { body = await response.json(); } catch { body = undefined; }
     if (cyberPolicy(body)) throw new SiteError('cyber_policy', CYBER_MESSAGE);
-    if (response.status === 401) throw new SiteError('needs_login', 'AjaxWS 面板访问令牌已失效，请更新令牌');
+    if (response.status === 401) throw new SiteError('needs_login', 'AjaxWS 网页会话已失效，请重新发起浏览器登录');
     const message = typeof body?.message === 'string' ? body.message : '';
     if (/captcha|turnstile|验证码|人机验证/i.test(message)) {
       throw new SiteError('captcha', 'AjaxWS 要求人工验证，请在网站完成签到');
     }
-    if (response.status === 403) throw new SiteError('needs_attention', 'AjaxWS 拒绝访问，请检查令牌权限或在网站处理验证');
+    if (response.status === 403) throw new SiteError('needs_attention', 'AjaxWS 拒绝访问，请在网站处理验证后重新登录');
     if (!response.ok || body?.success !== true) {
       if (/already checked in today|今日已签到|今天已签到/i.test(message)) throw new SiteError('already_done', '今天已签到');
       if (/check-in feature is not enabled|签到功能未启用/i.test(message)) throw new SiteError('inactive', '站点当前未开启签到');
@@ -238,7 +242,7 @@ export async function createAjaxwsPlugin(input = {}, options = {}, dependencies 
     const token = tokenInput(values?.accessToken, 'AjaxWS 面板访问令牌');
     const key = String(values?.apiKey ?? '').trim() ? tokenInput(values.apiKey, 'AjaxWS 模型 API Key') : undefined;
     const identity = accountIdentity(await callJson('/api/user/self', { token, signal }));
-    // 用户重新添加面板令牌是显式恢复操作，不沿用先前 cyber 停止状态。
+    // 用户重新登录是显式恢复操作，不沿用先前 cyber 停止状态。
     attempts.delete(identity.externalId);
     stoppedAccounts.delete(`panel:${identity.externalId}`);
     return {
@@ -249,11 +253,119 @@ export async function createAjaxwsPlugin(input = {}, options = {}, dependencies 
     };
   }
 
+  async function refreshSession(auth, signal) {
+    const cookie = tokenInput(auth.refresh, 'AjaxWS 登录会话');
+    if (/[;,"\\]/.test(cookie)) throw new SiteError('invalid_token', 'AjaxWS 登录会话格式异常，请重新登录');
+    let response;
+    try {
+      response = await fetchImpl(`${site.panel}/api/user/auth/refresh`, {
+        method: 'POST', redirect: 'error',
+        headers: { accept: 'application/json', origin: new URL(site.panel).origin,
+          cookie: `new_api_refresh=${cookie}`,
+          ...(auth.metadata?.ajaxwsSessionId ? { 'x-auth-session': auth.metadata.ajaxwsSessionId } : {}) },
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10000)]) : AbortSignal.timeout(10000),
+      });
+    } catch {
+      throw new SiteError(signal?.aborted ? 'cancelled' : 'request_failed', signal?.aborted ? '操作已取消' : 'AjaxWS 会话续期未确认，已停止，请重新登录');
+    }
+    let body;
+    try { body = await response.json(); } catch {}
+    if (cyberPolicy(body)) throw new SiteError('cyber_policy', CYBER_MESSAGE);
+    if (response.status === 401 || response.status === 409) {
+      throw Object.assign(new SiteError('needs_login', 'AjaxWS 会话已失效或发生变更，请重新登录'), { signIn: 'expired' });
+    }
+    if (!response.ok || body?.success !== true) throw new SiteError('request_failed', 'AjaxWS 会话续期失败，已停止');
+    const data = body.data;
+    const identity = accountIdentity(data?.user);
+    const expires = numeric(data?.access_expires_at) * 1000;
+    const session = data?.session;
+    const sessionExpires = numeric(session?.expires_at) * 1000;
+    if (data?.token_type !== 'Bearer' || !Number.isFinite(expires) || expires <= Date.now() ||
+      typeof session?.sid !== 'string' || !session.sid || session.current !== true ||
+      !Number.isFinite(sessionExpires) || sessionExpires <= Date.now()) {
+      throw new SiteError('invalid_response', 'AjaxWS 登录会话格式异常，请重新登录');
+    }
+    if (auth.metadata?.externalId && identity.externalId !== auth.metadata.externalId) {
+      throw new SiteError('needs_login', 'AjaxWS 返回了另一个账号，请重新登录');
+    }
+    if (auth.metadata?.ajaxwsSessionId && session.sid !== auth.metadata.ajaxwsSessionId) {
+      throw new SiteError('needs_login', 'AjaxWS 返回了另一个登录会话，请重新登录');
+    }
+    const cookies = response.headers.getSetCookie();
+    const rotated = cookies.map(value => /^new_api_refresh=([^;]*)/.exec(value.trim())?.[1]).find(Boolean);
+    if (!rotated) throw new SiteError('invalid_response', 'AjaxWS 未返回更新后的登录会话，请重新登录');
+    const token = tokenInput(data.access_token, 'AjaxWS 网页会话');
+    return { access: modelKey(auth) ?? token, panelToken: token, refresh: tokenInput(rotated, 'AjaxWS 登录会话'), expires,
+      ...(modelKey(auth) ? { key: modelKey(auth) } : {}), accountId: identity.externalId,
+      metadata: { ...auth.metadata, externalId: identity.externalId, identityLabel: identity.label,
+        ajaxwsSessionId: session.sid, checkinOnly: !modelKey(auth) } };
+  }
+
+  async function browserAuthorize(values, { signal } = {}) {
+    const key = String(values?.apiKey ?? '').trim() ? tokenInput(values.apiKey, 'AjaxWS 模型 API Key') : undefined;
+    if (signal?.aborted) throw new SiteError('cancelled', '操作已取消');
+    const browser = await openBrowser(`${site.panel}/profile`, { targetPrefix: `${site.panel}/` });
+    let closing;
+    const close = () => closing ??= Promise.resolve().then(() => browser.close());
+    const abort = () => { void close().catch(() => {}); };
+    const isActive = () => typeof browser.isActive === 'function' ? browser.isActive() : true;
+    signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) {
+      signal.removeEventListener('abort', abort);
+      await close();
+      throw new SiteError('cancelled', '操作已取消');
+    }
+    const readCookie = async () => {
+      const result = await browser.command('Network.getCookies', { urls: [`${site.panel}/api/user/auth/refresh`] });
+      const host = new URL(site.panel).hostname;
+      return result?.cookies?.find(cookie => {
+        const domain = String(cookie.domain ?? '').replace(/^\./, '');
+        return cookie.name === 'new_api_refresh' && cookie.httpOnly === true && cookie.path === '/api/user/auth' &&
+          (host === domain || host.endsWith(`.${domain}`)) && cookie.value;
+      })?.value;
+    };
+    return { url: '', method: 'auto', opened: true,
+      instructions: '在刚打开的 AjaxWS 浏览器窗口完成 GitHub 或账号登录。插件将保存会话，用于余额与每日签到；验证码需人工完成。',
+      async callback(_code, options = {}) {
+        const currentSignal = options.signal && signal ? AbortSignal.any([options.signal, signal]) : options.signal ?? signal;
+        currentSignal?.addEventListener('abort', abort, { once: true });
+        try {
+          const deadline = Date.now() + 5 * 60 * 1000;
+          let cookie;
+          while (Date.now() < deadline && isActive()) {
+            if (currentSignal?.aborted) throw new SiteError('cancelled', '操作已取消');
+            if (await readCookie()) {
+              await browser.command('Page.setWebLifecycleState', { state: 'frozen' });
+              cookie = await readCookie();
+              break;
+            }
+            await delay(500, undefined, currentSignal ? { signal: currentSignal } : undefined);
+          }
+          if (currentSignal?.aborted) throw new SiteError('cancelled', '操作已取消');
+          if (!cookie) throw new SiteError('needs_login', 'AjaxWS 登录未完成，请重新发起浏览器登录');
+          await close();
+          const session = await refreshSession({ refresh: cookie, ...(key ? { key } : {}) }, currentSignal);
+          attempts.delete(session.metadata.externalId);
+          stoppedAccounts.delete(`panel:${session.metadata.externalId}`);
+          return { type: 'success', ...session };
+        } catch (error) {
+          return { type: 'failed', error: currentSignal?.aborted ? '操作已取消'
+            : error instanceof SiteError ? error.message : 'AjaxWS 浏览器会话读取失败，请重新登录',
+            ...(error.code === 'cyber_policy' ? { err_type: 'cyber_policy' } : {}) };
+        } finally {
+          signal?.removeEventListener('abort', abort);
+          currentSignal?.removeEventListener('abort', abort);
+          await close();
+        }
+      },
+    };
+  }
+
   async function readUsage(auth, signal, locked = false) {
     const token = panelToken(auth);
     if (stopped(auth)) return { error: CYBER_MESSAGE, err_type: 'cyber_policy', windows: [] };
     if (!token) return { plan: 'AjaxWS API Key', windows: [
-      { name: '账户余额', display: '添加面板访问令牌以读取余额和每日签到', aside: true },
+      { name: '账户余额', display: '使用 AjaxWS 浏览器登录以读取余额和每日签到', aside: true },
     ] };
     try {
       const profile = await callJson('/api/user/self', { token, signal });
@@ -360,9 +472,9 @@ export async function createAjaxwsPlugin(input = {}, options = {}, dependencies 
 
   async function checkin(getAuth, _provider, { signal } = {}) {
     const auth = await getAuth();
-    if (!panelToken(auth)) return { outcome: 'ineligible', message: '自动签到需要 AjaxWS 面板访问令牌，模型 API Key 不能用于签到' };
+    if (!panelToken(auth)) return { outcome: 'ineligible', message: '请先使用 AjaxWS 浏览器登录，模型 API Key 不能用于签到' };
     const id = auth.metadata?.externalId;
-    if (!id) return { outcome: 'ineligible', message: '缺少 AjaxWS 账号身份，请重新添加面板访问令牌' };
+    if (!id) return { outcome: 'ineligible', message: '缺少 AjaxWS 账号身份，请重新发起浏览器登录' };
     if (activeCheckins.has(id)) return activeCheckins.get(id);
     const run = async current => {
       const latest = current ?? await getAuth();
@@ -387,9 +499,18 @@ export async function createAjaxwsPlugin(input = {}, options = {}, dependencies 
       provider: 'ajaxws', usage, checkin,
       methods: [
         {
-          id: 'session', type: 'api', label: 'AjaxWS 面板访问令牌（余额与自动签到）',
+          id: 'browser', type: 'oauth', label: 'AjaxWS 浏览器登录（余额与每日签到）',
+          prompts: [{ type: 'password', key: 'apiKey', message: '模型 API Key（可选，仅查余额和签到可留空）' }],
+          async authorize(values, options) {
+            try { return await browserAuthorize(values, options); }
+            catch (error) { return { type: 'failed', error: error instanceof SiteError ? error.message
+              : '无法打开 Chrome/Edge，请安装浏览器或设置 XINGCHI_BROWSER' }; }
+          },
+        },
+        {
+          id: 'session', type: 'api', label: 'AjaxWS 已有面板令牌（兼容方式）',
           prompts: [
-            { type: 'password', key: 'accessToken', message: '安全设置中的访问令牌（profile:read、wallet:read、wallet:write）' },
+            { type: 'password', key: 'accessToken', message: '已有面板访问令牌；没有令牌请改用浏览器登录' },
             { type: 'password', key: 'apiKey', message: '模型 API Key（可选，同一账号需要调用模型时填写）' },
           ],
           async authorize(values, { signal } = {}) {
@@ -411,7 +532,17 @@ export async function createAjaxwsPlugin(input = {}, options = {}, dependencies 
           },
         },
       ],
-      async refresh() { return {}; },
+      refreshLead: 60000,
+      async refresh(auth) {
+        if (stopped(auth)) throw Object.assign(new SiteError('cyber_policy', CYBER_MESSAGE), { signIn: 'expired' });
+        if (!auth?.refresh || !auth.metadata?.ajaxwsSessionId || !auth.metadata?.externalId) return {};
+        try { return await refreshSession(auth); }
+        catch (error) {
+          if (error.code === 'cyber_policy') throw Object.assign(await rememberStop(auth, true), { signIn: 'expired' });
+          // 刷新会轮换 Cookie；结果未确认时禁止宿主用旧 Cookie 再次续期。
+          throw Object.assign(error, { signIn: 'expired' });
+        }
+      },
       async loader(getAuth) {
         const initial = await getAuth();
         return {

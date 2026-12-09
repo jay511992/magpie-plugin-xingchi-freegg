@@ -93,9 +93,10 @@ test('AjaxWS is an independent provider with its own default origin', async () =
   assert.equal(config.provider.ajaxws.api, 'https://ai.ajaxws.xyz/v1');
 });
 
-test('AjaxWS panel-only and combined login return the host format that retains panel credentials', async t => {
+test('AjaxWS existing panel-token compatibility and combined login retain panel credentials', async t => {
   const f = await fixture(t);
   const session = f.plugin.auth.methods.find(method => method.id === 'session');
+  assert.ok(f.plugin.auth.methods.some(method => method.type === 'oauth' && method.label.includes('浏览器登录')));
   for (const apiKey of [undefined, MODEL_KEY]) {
     const result = await session.authorize({ accessToken: PANEL_TOKEN, apiKey });
     assert.equal(result.type, 'success');

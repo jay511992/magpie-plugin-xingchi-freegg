@@ -1,7 +1,7 @@
 {
   "name": "magpie-plugin-xingchi-freegg",
-  "version": "0.14.0",
-  "description": "Xingchi 多站点 Magpie 插件：十个独立供应商，新增 AjaxWS 模型 API、余额与自动签到",
+  "version": "0.14.1",
+  "description": "Xingchi 多站点 Magpie 插件：十个独立供应商，新增 AjaxWS 浏览器登录、模型 API、余额与自动签到",
   "type": "module",
   "main": "./index.mjs",
   "scripts": {

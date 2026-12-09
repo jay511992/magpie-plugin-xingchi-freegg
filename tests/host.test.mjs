@@ -234,7 +234,8 @@ test('Magpie loads all ten providers and persists FreeGG, OpenMinds and AjaxWS t
   assert.equal((await host.rpc('apiKey', { provider: 'freegg', method: freeggKeyMethod, inputs: { apiKey: key('freegg') } })).ok, true);
 
   const ajaxws = providers.find(provider => provider.id === 'ajaxws');
-  const ajaxwsSession = ajaxws.methods.findIndex(method => method.label.includes('面板访问令牌'));
+  assert.ok(ajaxws.methods.some(method => method.type === 'oauth' && method.label.includes('浏览器登录')));
+  const ajaxwsSession = ajaxws.methods.findIndex(method => method.label.includes('已有面板令牌'));
   const ajaxwsPanel = await host.rpc('apiKey', { provider: 'ajaxws', method: ajaxwsSession,
     inputs: { accessToken: token('ajaxws-panel') } });
   assert.equal(ajaxwsPanel.ok, true, ajaxwsPanel.error);
