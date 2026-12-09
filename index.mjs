@@ -1426,6 +1426,25 @@ function isHourlyUserLimit(message, rule) {
     /(?:用户|user|输入|input|轮|turn)/i.test(text)
 }
 
+function cyberPolicyResponse(payload, site, status) {
+  const error = payload?.response?.error ?? payload?.error ?? payload
+  const classified = [payload, error].some(value =>
+    [value?.err_type, value?.type, value?.code].includes("cyber_policy"))
+  const message = typeof error?.message === "string" ? error.message : ""
+  const chatflowsCyber = site.id === "chatflowsai" && status === 400 &&
+    /站点出错了[，,\s]*请稍后重试[；;，,\s]*多次出现请联系管理员/.test(message)
+  if (!classified && !chatflowsCyber) return undefined
+  // The host keeps HTTP status/body, but drops custom properties on thrown errors.
+  // Keep error.type for Magpie's err_type extraction; never forward the retry advice.
+  return Response.json({
+    err_type: "cyber_policy",
+    error: {
+      type: "cyber_policy", code: "cyber_policy", err_type: "cyber_policy",
+      message: "cyber_policy: 请求已终止，等待用户明确指示。",
+    },
+  }, { status: 400 })
+}
+
 function createSitePlugin(input, options, site, turnLimits, providerId = site.id) {
   const magpieDir = String(input?.directory ?? input?.worktree ?? "").trim()
   const baseUrl = String(options?.baseUrl ?? site.baseUrl).replace(/\/+$/, "")
@@ -2253,18 +2272,25 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
               let clientNotAllowed = inspected.errorCode === "client_not_allowed"
               let errorText = String(inspected.errorText ?? "")
               let outputStarted = false
-              if (replayable && feedback === undefined &&
+              if (feedback === undefined &&
                   !res.headers.get("content-type")?.includes("text/event-stream") &&
-                  (!res.ok || res.headers.get("content-type")?.includes("application/json"))) {
+                  (!res.ok || (replayable && res.headers.get("content-type")?.includes("application/json")))) {
                 const peek = await res.clone().text()
-                // 两种网关拒绝各重试一次；不重试配额、网络或普通上游失败。
-                clientNotAllowed ||= peek.includes("client_not_allowed")
                 let error
                 try { error = JSON.parse(peek) } catch {}
-                if (!res.ok || error?.status !== "completed") feedback = parseTurnFeedback(error)
-                errorText ||= String(error?.error?.message ?? error?.message ?? peek ?? "").slice(0, 500)
-                const output = error?.response?.output ?? error?.output
-                outputStarted = Array.isArray(output) && output.length > 0
+                const stopped = cyberPolicyResponse(error, site, res.status)
+                if (stopped) {
+                  if (res.body) await res.body.cancel().catch(() => {})
+                  return stopped
+                }
+                if (replayable) {
+                  // 两种网关拒绝各重试一次；不重试配额、网络或普通上游失败。
+                  clientNotAllowed ||= peek.includes("client_not_allowed")
+                  if (!res.ok || error?.status !== "completed") feedback = parseTurnFeedback(error)
+                  errorText ||= String(error?.error?.message ?? error?.message ?? peek ?? "").slice(0, 500)
+                  const output = error?.response?.output ?? error?.output
+                  outputStarted = Array.isArray(output) && output.length > 0
+                }
               }
               if (canFallbackUa && clientNotAllowed && !outputStarted) {
                 uaRetried = true

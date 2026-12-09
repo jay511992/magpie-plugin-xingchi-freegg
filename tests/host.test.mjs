@@ -80,6 +80,9 @@ test('Magpie loads all eight providers and persists FreeGG and OpenMinds through
       if (path === '/v1/models') return json({ data: [{ id: 'gpt-6.1-sol' }] });
       if (path === '/v1/responses') {
         assert.equal(authorization, key(1));
+        if (source === 'https://ai.chatflowsai.com' && request.headers['x-fixture-cyber'] === '1') {
+          return json({ error: { message: '站点出错了，请稍后重试；多次出现请联系管理员' } }, 400);
+        }
         if (body.stream) {
           response.setHeader('content-type', 'text/event-stream');
           if (source === 'https://ai.chatflowsai.com' && request.headers['x-fixture-truncated'] === '1') {
@@ -188,6 +191,19 @@ test('Magpie loads all eight providers and persists FreeGG and OpenMinds through
   assert.equal(chatflowsPartial.status, 200);
   assert.equal(chatflowsPartial.text, 'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"chatflows-partial"}\n\n');
   assert.equal(traffic.filter(request => request.source === 'https://ai.chatflowsai.com' && request.path === '/v1/responses').length, beforePartial + 1);
+  const beforeCyber = traffic.filter(request => request.path === '/v1/responses').length;
+  const chatflowsCyber = await host.rpc('fetch', {
+    provider: 'chatflowsai', account: chatflowsAccount.account, model: 'gpt-6.1-sol', npm: '@ai-sdk/openai',
+    url: 'https://ai.chatflowsai.com/v1/responses', method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-fixture-cyber': '1' },
+    body: Buffer.from(JSON.stringify({ model: 'gpt-6.1-sol', input: 'local cyber fixture', stream: true })).toString('base64'),
+  });
+  const cyberError = JSON.parse(chatflowsCyber.text).error;
+  assert.equal(cyberError.err_type, 'cyber_policy');
+  assert.equal(cyberError.type, 'cyber_policy');
+  assert.equal(cyberError.code, 'cyber_policy');
+  assert.doesNotMatch(cyberError.message, /重试|retry/i);
+  assert.equal(traffic.filter(request => request.path === '/v1/responses').length, beforeCyber + 1);
   const freegg = providers.find(provider => provider.id === 'freegg');
   const sessionMethod = freegg.methods.findIndex(method => method.label.includes('只读令牌'));
   const freeggAccount = await host.rpc('apiKey', { provider: 'freegg', method: sessionMethod, inputs: { accessToken: token('freegg') } });
@@ -253,6 +269,7 @@ test('Magpie loads all eight providers and persists FreeGG and OpenMinds through
     passed: true, plugin: pluginPath, host: executable.host, bun: executable.bun,
     providers: suppliers, claimPosts, refreshPosts,
     verified: ['eight provider registration', 'ChatflowsAI tools and incomplete SSE with obsolete buffering enabled',
+      'ChatflowsAI cyber_policy survives host RPC without retry instructions or repeated upstream requests',
       'FreeGG wallet and model key', 'OpenMinds legacy API accounts',
       'live model catalog', 'Responses tools and SSE', 'isolated accounts', 'claim once', 'restart and refresh persistence'],
   }, null, 2));
