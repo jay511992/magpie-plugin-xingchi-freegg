@@ -39,6 +39,7 @@ import { createFreeggPlugin } from "./freegg.mjs"
 
 const BASE_URL = SITES.xingchi.baseUrl
 const OPENMINDS_ORIGIN = new URL(SITES.openminds.panelSite).origin
+const YONGHE_ORIGIN = new URL(SITES.yonghe.panelSite).origin
 
 // 网关放行的客户端 token（UA 的 "<token>/" 位置，实测）。
 const ALLOWED_UA_TOKENS = new Set([
@@ -202,7 +203,10 @@ async function requestPanelUrl(url, options = {}) {
   if (token) headers.authorization = `Bearer ${token}`
   if (ua) headers["user-agent"] = ua
   const target = new URL(url)
-  if (target.origin === OPENMINDS_ORIGIN && target.pathname.startsWith("/api/v1/")) {
+  // 雍和AI 的续期不属于个人面板请求；其余现有调用都是面板 UI 路径。
+  const panelUi = target.origin === OPENMINDS_ORIGIN ||
+    (target.origin === YONGHE_ORIGIN && target.pathname !== "/api/v1/auth/refresh")
+  if (panelUi && target.pathname.startsWith("/api/v1/")) {
     headers["X-User-UI-Request"] = "1"
   }
   if (body !== undefined) headers["content-type"] = "application/json"
@@ -250,16 +254,16 @@ async function panelApiRequest(panelBase, path, options = {}) {
 
 // 星驰用面板自带的 /user/checkin；ChatflowsAI/OmniAI 用自定义签到页的
 // /api/checkin 系列；Apifuli/Apikey Casa 用面板里的 /redeem/checkin；
-// 轻享AI 用新版 Sub2API 的 /check-in 系列。
+// 轻享AI 用新版 Sub2API 的 /check-in 系列；雍和AI 用签到悬浮组件接口。
 function checkinMode(site) {
   const style = site?.checkin?.style
-  return style === "custom" || style === "redeem" || style === "signin" || style === "claim" ? style : "panel"
+  return style === "custom" || style === "widget" || style === "redeem" || style === "signin" || style === "claim" ? style : "panel"
 }
 
 // 每个样式的签到状态接口：自定义页面挂在站点根下，其余挂在 /api/v1 下；
 // 兑换签到顺带查当月日历，新版签到直接读状态。
 function checkinStatusPath(site, mode) {
-  if (mode === "custom" || mode === "signin" || mode === "claim") return site.checkin.statusPath
+  if (mode === "custom" || mode === "widget" || mode === "signin" || mode === "claim") return site.checkin.statusPath
   if (mode === "redeem") return `${site.checkin.statusPath}?month=${beijingMonth()}&page=1&page_size=1`
   return "/user/checkin"
 }
@@ -322,6 +326,21 @@ function customCheckinData(state) {
     amount: Number.isFinite(amount) ? amount : undefined,
     streak: Number.isFinite(streak) ? streak : undefined,
     until: typeof status.next_reset_at === "string" ? status.next_reset_at : "",
+  }
+}
+
+// 雍和AI 的签到组件：enabled && !checked 时可领，金额以页面的人民币标签显示。
+function widgetCheckinData(state) {
+  const status = state?.data ?? {}
+  const amount = Number(status.today_amount)
+  const streak = Number(status.streak)
+  return {
+    valid: typeof status.enabled === "boolean" && typeof status.checked === "boolean",
+    enabled: status.enabled === true,
+    checkedIn: status.checked === true,
+    canCheckin: status.enabled === true && status.checked === false,
+    amount: Number.isFinite(amount) ? amount : undefined,
+    streak: Number.isFinite(streak) ? streak : undefined,
   }
 }
 
@@ -865,18 +884,20 @@ function modelEntry(spec, id, toolCall = true) {
 
 // magpie 的 models 钩子读的是内部形状：推理能力在 capabilities 里，
 // 发给厂商的模型名在 api.id 里。形状不对，magpie 会当成"这个模型不推理"。
-function wireEntry(entry, { apiId, name, rate, baseUrl, reasoning = true } = {}) {
+function wireEntry(entry, { apiId, name, rate, baseUrl, reasoning = true, toolCall } = {}) {
   const claude = isClaudeModel(entry.id)
+  const supportsTools = toolCall ?? (entry.tool_call !== false)
   const out = {
     ...entry,
     id: apiId ?? entry.id,
     name: name ?? entry.name,
+    tool_call: supportsTools,
     api: { id: apiId ?? entry.id, url: baseUrl, npm: claude ? "@ai-sdk/anthropic" : "@ai-sdk/openai" },
     capabilities: {
       temperature: true,
       reasoning,
       attachment: false,
-      toolcall: entry.tool_call !== false,
+      toolcall: supportsTools,
       input: { text: true },
       output: { text: true },
     },
@@ -1229,7 +1250,7 @@ async function readPanelUsageWindows(input, auth, panelBase, ua, site, providerI
   const signal = AbortSignal.timeout(3000)
   const mode = checkinMode(site)
   const read = (path, token) => panelRequest(panelBase, path, { token, ua, signal }).catch(() => null)
-  const readCheckin = (token) => mode === "custom" || mode === "claim"
+  const readCheckin = (token) => mode === "custom" || mode === "widget" || mode === "claim"
     ? panelApiRequest(panelBase, site.checkin.statusPath, { token, ua, signal }).catch(() => null)
     : read(checkinStatusPath(site, mode), token)
   let [checkin, profile] = await Promise.all([
@@ -1265,15 +1286,17 @@ async function readPanelUsageWindows(input, auth, panelBase, ua, site, providerI
               : `今日可领取，最多 ${summary.available.toFixed(2)} USD`
         windows.push({ name: "每日领取", display, resetsAt: summary.until, aside: true })
       }
-    } else if (mode === "custom") {
-      const summary = customCheckinData(checkin)
-      if (summary.enabled) {
+    } else if (mode === "custom" || mode === "widget") {
+      const summary = mode === "widget" ? widgetCheckinData(checkin) : customCheckinData(checkin)
+      if (panelSucceeded(checkin) && summary.valid !== false && summary.enabled) {
+        const reward = summary.amount === undefined ? ""
+          : mode === "widget" ? `¥${summary.amount}` : `${summary.amount} 额度`
         windows.push({
           name: "每日签到",
           display: summary.checkedIn
             ? `今日已签到${summary.streak !== undefined ? ` · 连续 ${summary.streak} 天` : ""}`
             : summary.canCheckin
-              ? `今日可签到${summary.amount !== undefined ? ` · 奖励 ${summary.amount} 额度` : ""}`
+              ? `今日可签到${reward ? ` · 奖励 ${reward}` : ""}`
               : "今日暂不可签到",
           ...(summary.until ? { resetsAt: summary.until } : {}),
           aside: true,
@@ -1636,7 +1659,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
             // 先验一下令牌，顺便拿到账号邮箱。
             let email
             try {
-              const me = await panelRequest(panelBase, "/auth/me", { token: accessToken, ua })
+              const me = await panelRequest(panelBase, site.panelIdentityPath ?? "/auth/me", { token: accessToken, ua })
               if (!me.ok) {
                 return {
                   type: "failed",
@@ -1848,7 +1871,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
           finally { if (openmindsClaims.get(identity) === pending) openmindsClaims.delete(identity) }
         }
         const statusPath = checkinStatusPath(site, mode)
-        const readState = (token) => mode === "custom"
+        const readState = (token) => mode === "custom" || mode === "widget"
           ? panelApiRequest(panelBase, statusPath, { token, ua, signal })
           : panelRequest(panelBase, statusPath, { token, ua, signal })
         let token = String(panelTokenOf(auth) ?? "").trim()
@@ -1873,7 +1896,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
           if (!renewed) {
             return {
               outcome: "failed",
-              message: `${site.name} 网页会话已过期，请运行 magpie plugin login xingchi 并选择该站点重新登录`,
+              message: `${site.name} 网页会话已过期，请运行 magpie plugin login ${site.id} 重新登录`,
             }
           }
           token = renewed.accessToken
@@ -1896,14 +1919,17 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
           }
         }
 
-        if (mode === "custom") {
+        if (mode === "custom" || mode === "widget") {
           if (!panelSucceeded(state)) {
             return {
               outcome: "failed",
               message: `读取签到状态失败：${state.message ?? `HTTP ${state.status}`}`,
             }
           }
-          const summary = customCheckinData(state)
+          const summary = mode === "widget" ? widgetCheckinData(state) : customCheckinData(state)
+          if (summary.valid === false) {
+            return { outcome: "failed", message: "签到状态返回异常" }
+          }
           if (summary.enabled === false) {
             return { outcome: "inactive", message: "站点当前没有开启每日签到活动" }
           }
@@ -1921,19 +1947,27 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
 
           let claim
           try {
-            claim = await panelApiRequest(panelBase, site.checkin.claimPath, { method: "POST", token, ua })
+            claim = await panelApiRequest(panelBase, site.checkin.claimPath, {
+              method: "POST", token, ua, signal,
+              ...(mode === "widget" ? { redirect: "error" } : {}),
+            })
           } catch (err) {
             return { outcome: "failed", message: `签到失败：${String(err?.message ?? err)}` }
           }
           if (panelSucceeded(claim)) {
-            const credit = Number(claim.data?.amount ?? summary.amount)
+            const credit = Number(claim.data?.amount ?? (mode === "widget" ? undefined : summary.amount))
+            if (mode === "widget" && !Number.isFinite(credit)) {
+              return { outcome: "failed", message: "签到已提交，但领取结果无法确认，请先核对网站记录" }
+            }
             const streak = Number(claim.data?.streak ?? summary.streak)
             return {
               outcome: "claimed",
               credit: Number.isFinite(credit) ? credit : undefined,
               streak: Number.isFinite(streak) ? streak : undefined,
               ...(summary.until ? { until: summary.until } : {}),
-              message: `签到成功，获得 ${Number.isFinite(credit) ? credit : 0} 额度`,
+              message: mode === "widget"
+                ? `签到成功，获得 ¥${Number.isFinite(credit) ? credit : 0} 余额`
+                : `签到成功，获得 ${Number.isFinite(credit) ? credit : 0} 额度`,
             }
           }
           if (claim.status === 409 || claim.code === 409 || claim.reason === "CHECKIN_ALREADY_CLAIMED") {
@@ -2407,10 +2441,13 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
                           tool_call: true,
                           modalities: { input: ["text"] },
                         },
-                    { apiId: entryId, name, rate: g.rate, baseUrl, reasoning: spec !== undefined },
+                    {
+                      apiId: entryId, name, rate: g.rate, baseUrl,
+                      reasoning: spec !== undefined, toolCall: site.toolCall,
+                    },
                   )
                   out[entryId] = entry
-                  toolProbes.push({ id, key: gkey, entry })
+                  if (site.probeTools !== false) toolProbes.push({ id, key: gkey, entry })
                   if (!modelGroup.has(id)) modelGroup.set(id, g.id)
                 }
               }
@@ -2466,7 +2503,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
         for (const row of data) {
           const id = row?.id
           if (!id || id.startsWith("gpt-image")) continue
-          ids.push(id)
+          if (site.probeTools !== false) ids.push(id)
           const spec = MODELS[id] ?? CLAUDE_OPUS_MODELS[id]
           const groupId = cache?.models?.[id] ?? cache?.primary
           const group = groupId ? cache?.groups?.[String(groupId)] : null
@@ -2485,7 +2522,10 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
                   tool_call: true,
                   modalities: { input: ["text"] },
                 },
-            { apiId: id, name, rate: group?.rate, baseUrl, reasoning: spec !== undefined },
+            {
+              apiId: id, name, rate: group?.rate, baseUrl,
+              reasoning: spec !== undefined, toolCall: site.toolCall,
+            },
           )
           out[id] = entry
         }
@@ -2578,6 +2618,9 @@ export const QingxiangPlugin = (input, options = {}) =>
 // OpenMinds：保留既有账号入口，并支持每日领取。
 export const OpenMindsPlugin = (input, options = {}) =>
   singleSitePlugin(input, options, SITES.openminds)
+
+export const YonghePlugin = (input, options = {}) =>
+  singleSitePlugin(input, options, SITES.yonghe)
 
 export const FreeggPlugin = (input, options = {}) =>
   createFreeggPlugin(input, options)

@@ -129,7 +129,7 @@ async function fixture(t, initial = {}) {
   return { plugin, auth, state, saved };
 }
 
-test('combined plugin keeps every existing provider and adds FreeGG', async () => {
+test('combined plugin keeps every existing provider and adds Yonghe', async () => {
   const factories = [
     ['xingchi', plugins.XingchiPlugin],
     ['chatflowsai', plugins.ChatflowsAIPlugin],
@@ -139,6 +139,7 @@ test('combined plugin keeps every existing provider and adds FreeGG', async () =
     ['qingxiang', plugins.QingxiangPlugin],
     ['openminds', plugins.OpenMindsPlugin],
     ['freegg', plugins.FreeggPlugin],
+    ['yonghe', plugins.YonghePlugin],
   ];
   const ids = [];
   for (const [, factory] of factories) {
@@ -149,7 +150,7 @@ test('combined plugin keeps every existing provider and adds FreeGG', async () =
     ids.push(plugin.provider.id);
     assert.equal(plugin.auth.provider, id);
   }
-  assert.deepEqual(ids.sort(), ['apifuli', 'apikey-casa', 'chatflowsai', 'freegg', 'omniai', 'openminds', 'qingxiang', 'xingchi']);
+  assert.deepEqual(ids.sort(), ['apifuli', 'apikey-casa', 'chatflowsai', 'freegg', 'omniai', 'openminds', 'qingxiang', 'xingchi', 'yonghe']);
 });
 
 test('OpenMinds claims once, confirms with a read, and accepts the installed legacy account fields', async t => {

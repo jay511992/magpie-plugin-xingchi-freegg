@@ -103,6 +103,25 @@ export const SITES = Object.freeze({
     conversationLimits: false,
     panelUsageAuthoritative: true,
   }),
+  yonghe: Object.freeze({
+    id: "yonghe",
+    name: "雍和AI",
+    baseUrl: "https://a.12300.top/v1",
+    panelSite: "https://a.12300.top",
+    panelIdentityPath: "/user/profile",
+    // 站点公开签到组件使用 checked / today_amount，而不是 can_checkin。
+    checkin: Object.freeze({
+      style: "widget",
+      statusPath: "/api/checkin/status",
+      claimPath: "/api/checkin",
+    }),
+    conversationLimits: false,
+    panelUsageAuthoritative: true,
+    // 刷新目录只读模型列表，不发送用于探测工具能力的生成请求。
+    probeTools: false,
+    // 工具能力尚未确认；暂不向 Magpie 声明模型支持工具调用。
+    toolCall: false,
+  }),
 })
 
 export function resolveSite(id = "xingchi") {

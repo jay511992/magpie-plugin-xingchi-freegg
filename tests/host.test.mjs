@@ -25,12 +25,12 @@ async function runtime() {
   } catch {}
 }
 
-test('Magpie loads all eight providers and persists FreeGG and OpenMinds through login, models, claims and restart', { timeout: 60000 }, async t => {
+test('Magpie loads all nine providers and persists FreeGG and OpenMinds through login, models, claims and restart', { timeout: 60000 }, async t => {
   const executable = await runtime();
   if (!executable) return t.skip('Set MAGPIE_HOST and MAGPIE_BUN to run the installed Magpie host');
   const output = process.env.MAGPIE_TEST_OUTPUT ?? tmpdir();
   await mkdir(output, { recursive: true });
-  const directory = await mkdtemp(join(output, 'magpie-eight-provider-'));
+  const directory = await mkdtemp(join(output, 'magpie-nine-provider-'));
   const authPath = join(directory, 'fixture-accounts.json');
   const pluginPath = process.env.MAGPIE_PLUGIN_UNDER_TEST ?? fileURLToPath(new URL('../', import.meta.url));
   const preload = fileURLToPath(new URL('./fixtures/route-fetch.mjs', import.meta.url));
@@ -108,7 +108,7 @@ test('Magpie loads all eight providers and persists FreeGG and OpenMinds through
   });
   await new Promise(done => server.listen(0, '127.0.0.1', done));
   const origin = `http://127.0.0.1:${server.address().port}`;
-  const suppliers = ['xingchi', 'chatflowsai', 'omniai', 'apifuli', 'apikey-casa', 'qingxiang', 'openminds', 'freegg'];
+  const suppliers = ['xingchi', 'chatflowsai', 'omniai', 'apifuli', 'apikey-casa', 'qingxiang', 'openminds', 'freegg', 'yonghe'];
   const hosts = [];
   const logs = [];
   const launch = async () => {
@@ -268,7 +268,7 @@ test('Magpie loads all eight providers and persists FreeGG and OpenMinds through
   await writeFile(join(directory, 'result.json'), JSON.stringify({
     passed: true, plugin: pluginPath, host: executable.host, bun: executable.bun,
     providers: suppliers, claimPosts, refreshPosts,
-    verified: ['eight provider registration', 'ChatflowsAI tools and incomplete SSE with obsolete buffering enabled',
+    verified: ['nine provider registration', 'ChatflowsAI tools and incomplete SSE with obsolete buffering enabled',
       'ChatflowsAI cyber_policy survives host RPC without retry instructions or repeated upstream requests',
       'FreeGG wallet and model key', 'OpenMinds legacy API accounts',
       'live model catalog', 'Responses tools and SSE', 'isolated accounts', 'claim once', 'restart and refresh persistence'],
