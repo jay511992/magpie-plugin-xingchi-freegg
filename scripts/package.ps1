@@ -20,7 +20,7 @@ try {
     & tar -xzf $tarball -C $stage
     if ($LASTEXITCODE -ne 0) { throw 'Cannot extract the npm package' }
     $plugin = Join-Path $stage 'package'
-    foreach ($file in @($manifest.main, 'freegg.mjs', 'sites.mjs', 'browser.mjs', 'icons/128.png', 'LICENSE', 'THIRD_PARTY_NOTICES.md')) {
+    foreach ($file in @($manifest.main, 'freegg.mjs', 'ajaxws.mjs', 'sites.mjs', 'browser.mjs', 'icons/128.png', 'LICENSE', 'THIRD_PARTY_NOTICES.md')) {
         if (-not (Test-Path -LiteralPath (Join-Path $plugin $file) -PathType Leaf)) { throw ('Missing package resource: ' + $file) }
     }
     Add-Type -AssemblyName System.IO.Compression.FileSystem

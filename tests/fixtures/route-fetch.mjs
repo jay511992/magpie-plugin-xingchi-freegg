@@ -9,7 +9,7 @@ const allowed = new Set([
   'https://ai.chatflowsai.com', 'https://sub.omniai.cc',
   'https://apifuli.com', 'https://apikey.casa',
   'https://gogo.aiqingxiang.xyz', 'https://openminds.one',
-  'https://freegg.app', 'https://a.12300.top',
+  'https://freegg.app', 'https://a.12300.top', 'https://ai.ajaxws.xyz',
 ]);
 const nativeFetch = globalThis.fetch;
 globalThis.fetch = (input, init) => {
