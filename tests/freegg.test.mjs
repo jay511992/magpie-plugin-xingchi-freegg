@@ -56,6 +56,8 @@ async function fixture(t, initial = {}) {
     const body = chunks.length ? Buffer.concat(chunks).toString() : undefined;
     if (path !== '/api/user/auth/refresh') {
       state.requests.push({ method: request.method, path, userAgent: request.headers['user-agent'],
+        originator: request.headers.originator, windowId: request.headers['x-codex-window-id'],
+        sessionId: request.headers['session-id'],
         authorization: request.headers.authorization, body });
     }
     if (state.statusCode) return reply(response, { success: false }, state.statusCode);
@@ -71,6 +73,9 @@ async function fixture(t, initial = {}) {
     if (path === '/api/user/auth/refresh') {
       state.refreshUserAgents = state.refreshUserAgents ?? [];
       state.refreshUserAgents.push(request.headers['user-agent']);
+      state.refreshFingerprints = state.refreshFingerprints ?? [];
+      state.refreshFingerprints.push({ originator: request.headers.originator,
+        windowId: request.headers['x-codex-window-id'], sessionId: request.headers['session-id'] });
       if (!state.refreshAccepted || (state.refreshAcceptedOnce && state.refreshCalls > 0)) {
         return reply(response, { success: false, code: 'AUTH_SESSION_MISMATCH', message: 'Conflict' }, 409);
       }
@@ -165,6 +170,9 @@ test('FreeGG long-lived token reads only its owner balance and stays separate fr
     .every(request => request.authorization === `Bearer ${TOKEN}`));
   assert.ok(f.state.requests.filter(request => request.path === '/api/user/self')
     .every(request => String(request.userAgent).startsWith('codex_cli_rs/')));
+  assert.ok(f.state.requests.filter(request => request.path === '/api/user/self')
+    .every(request => request.originator === 'codex_cli_rs' && request.windowId === request.sessionId &&
+      /^[0-9a-f-]{36}$/i.test(request.windowId)));
   assert.ok(f.state.requests.every(request => request.authorization !== `Bearer ${API_KEY}`));
 });
 
@@ -179,6 +187,8 @@ test('FreeGG verifies the model API key, lists live models, and blocks cross-ori
   assert.deepEqual(Object.keys(models), ['gpt-fixture']);
   assert.ok(f.state.requests.filter(request => request.path === '/v1/models')
     .every(request => String(request.userAgent).startsWith('codex_cli_rs/')));
+  assert.ok(f.state.requests.filter(request => request.path === '/v1/models')
+    .every(request => request.originator === 'codex_cli_rs' && request.windowId === request.sessionId));
   const loader = await f.plugin.auth.loader(async () => ({ type: 'api', key: API_KEY }));
   const response = await loader.fetch(`${f.origin}/v1/responses`, { method: 'POST', body: '{}' });
   assert.equal(response.status, 200);
@@ -272,6 +282,9 @@ test('FreeGG GitHub session check-in refreshes once and reports the allowance cr
   assert.equal(result.credit, 1);
   assert.equal(f.state.refreshUserAgents?.length, 1);
   assert.ok(String(f.state.refreshUserAgents[0]).startsWith('codex_cli_rs/'));
+  const fp = f.state.refreshFingerprints[0];
+  assert.equal(fp.originator, 'codex_cli_rs');
+  assert.equal(fp.windowId, fp.sessionId);
   const saved = f.saved[0];
   assert.equal(saved.id, 'freegg');
   assert.equal(saved.body.type, 'oauth');

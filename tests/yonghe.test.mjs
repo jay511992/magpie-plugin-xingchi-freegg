@@ -90,6 +90,11 @@ test('Yonghe web-token login keeps its own origin, identity and panel UI header'
   assert.ok(f.state.requests.every(request => request.headers.authorization === `Bearer ${TOKEN}`));
   assert.ok(f.state.requests.every(request => request.headers['x-user-ui-request'] === '1'));
   assert.ok(f.state.requests.every(request => String(request.userAgent).startsWith('codex_cli_rs/')));
+  assert.ok(f.state.requests.every(request => request.headers.originator === 'codex_cli_rs'));
+  assert.ok(f.state.requests.every(request =>
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(request.headers['x-codex-window-id'])));
+  assert.ok(f.state.requests.every(request =>
+    request.headers['x-codex-window-id'] === request.headers['session-id']));
   assert.equal(f.state.requests.filter(request => request.method === 'POST').length, 0);
 });
 

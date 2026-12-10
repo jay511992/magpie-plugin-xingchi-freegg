@@ -32,7 +32,7 @@ import { createTurnLimitCache, isTurnLimit, parseTurnFeedback, turnLimitScope } 
 import { inspectStreamTurnLimit } from "./stream-limits.mjs"
 import { SITES, resolveSite, siteAccount } from "./sites.mjs"
 import { createFreeggPlugin } from "./freegg.mjs"
-import { resolveBlindUserAgent } from "./ua.mjs"
+import { CODEX_FINGERPRINT_HEADERS, resolveBlindUserAgent } from "./ua.mjs"
 
 const BASE_URL = SITES.xingchi.baseUrl
 const OPENMINDS_ORIGIN = new URL(SITES.openminds.panelSite).origin
@@ -158,7 +158,7 @@ function panelApiUrl(panelBase, path) {
 // 错误则是 { code, message, reason? }。这里统一拆成 { status, ok, data, reason, message }。
 async function requestPanelUrl(url, options = {}) {
   const { token, method = "GET", body, ua, signal, redirect = "follow" } = options
-  const headers = { accept: "application/json" }
+  const headers = { accept: "application/json", ...CODEX_FINGERPRINT_HEADERS }
   if (token) headers.authorization = `Bearer ${token}`
   if (ua) headers["user-agent"] = ua
   const target = new URL(url)
@@ -556,7 +556,7 @@ function ensureGroupKeys(panelBase, token, ua, primaryKey) {
 async function listModelsForKey(baseUrl, key, ua) {
   try {
     const res = await fetch(`${baseUrl}/models`, {
-      headers: { authorization: `Bearer ${key}`, "user-agent": ua },
+      headers: { authorization: `Bearer ${key}`, "user-agent": ua, ...CODEX_FINGERPRINT_HEADERS },
       signal: AbortSignal.timeout(15000),
     })
     if (!res.ok) return []
@@ -871,6 +871,7 @@ async function probeToolSupport(baseUrl, key, model, ua) {
         authorization: `Bearer ${key}`,
         "content-type": "application/json",
         "user-agent": ua,
+        ...CODEX_FINGERPRINT_HEADERS,
       },
       body: JSON.stringify({
         model,
@@ -1730,7 +1731,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
           let gatewayError = ""
           try {
             const res = await fetch(`${baseUrl}/usage`, {
-              headers: { authorization: `Bearer ${key}`, "user-agent": ua },
+              headers: { authorization: `Bearer ${key}`, "user-agent": ua, ...CODEX_FINGERPRINT_HEADERS },
               signal: AbortSignal.timeout(9000),
             })
             if (res.ok) {
@@ -2454,7 +2455,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
         let data
         try {
           const res = await fetch(`${baseUrl}/models`, {
-            headers: { authorization: `Bearer ${key}`, "user-agent": ua },
+            headers: { authorization: `Bearer ${key}`, "user-agent": ua, ...CODEX_FINGERPRINT_HEADERS },
             signal: AbortSignal.timeout(15000),
           })
           if (!res.ok) return provider.models
