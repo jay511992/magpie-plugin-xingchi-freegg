@@ -56,9 +56,9 @@ function modelEntry(model, baseUrl) {
   };
 }
 
-export async function createFreeggPlugin(input = {}, options = {}, dependencies = {}) {
+export async function createFreeggPlugin(input = {}, options = {}, { fetchImpl: fetchOverride, browserLogin } = {}) {
   const site = siteUrls(options);
-  const fetchImpl = dependencies.fetchImpl ?? fetch;
+  const fetchImpl = fetchOverride ?? fetch;
   const queues = new Map();
 
   function serial(key, work) {

@@ -120,6 +120,14 @@ test('FreeGG is an independently exported Magpie provider', async () => {
   assert.equal(provider.provider.id, 'freegg');
 });
 
+test('FreeGG export includes the GitHub login method from the host factory', async () => {
+  const provider = await plugins.FreeggPlugin({ directory: tmpdir() }, {});
+  const github = provider.auth.methods.find(method => method.id === 'github');
+  assert.equal(github?.type, 'oauth');
+  assert.match(github?.label ?? '', /GitHub/);
+  assert.equal(typeof github?.authorize, 'function');
+});
+
 test('FreeGG long-lived token reads only its owner balance and stays separate from model keys', async t => {
   const f = await fixture(t);
   assert.ok(f.plugin, 'FreeGG provider export is required');
@@ -189,7 +197,7 @@ test('FreeGG rejects redirects instead of forwarding panel or model credentials'
   });
   const f = await fixture(t, { redirect: `http://127.0.0.1:${foreign.address().port}/leak` });
   assert.ok(f.plugin, 'FreeGG provider export is required');
-  for (const method of f.plugin.auth.methods) {
+  for (const method of f.plugin.auth.methods.filter(entry => entry.id !== 'github')) {
     const result = await method.authorize({ accessToken: TOKEN, apiKey: API_KEY });
     assert.equal(result.type, 'failed');
   }

@@ -1163,11 +1163,11 @@ async function browserAuthorize({ panelBase, userAgent, loginSite, name }) {
 
 // FreeGG 的 GitHub OAuth 登录：打开 /sign-in，用户完成 GitHub 授权后插件通过
 // CDP 读取轮换后的 new_api_refresh cookie（见 browser.mjs captureFreeggSession）。
-function freeggBrowserLogin({ origin, panelOrigin }) {
+function freeggBrowserLogin(site) {
   return async () => {
-    const site = String(panelOrigin ?? origin ?? "https://freegg.app").replace(/\/+$/, "")
-    const session = await openBrowserSession(`${site}/sign-in`, {
-      targetPrefix: `${site}/`,
+    const origin = String(site?.panelOrigin ?? site?.origin ?? "https://freegg.app").replace(/\/+$/, "")
+    const session = await openBrowserSession(`${origin}/sign-in`, {
+      targetPrefix: `${origin}/`,
     })
     return {
       url: "",
@@ -1176,7 +1176,7 @@ function freeggBrowserLogin({ origin, panelOrigin }) {
       opened: true,
       callback: async () => {
         try {
-          const found = await captureFreeggSession(session, { origin: site })
+          const found = await captureFreeggSession(session, { origin })
           if (!found?.refresh) {
             return { type: "failed", error: "登录超时了，请重新发起登录" }
           }
