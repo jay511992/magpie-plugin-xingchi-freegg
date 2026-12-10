@@ -30,7 +30,7 @@ import { readFile, writeFile } from "node:fs/promises"
 import { dirname, join as joinPath } from "node:path"
 import { fileURLToPath } from "node:url"
 
-import { openBrowserSession, captureFreeggSession } from "./browser.mjs"
+import { openBrowserSession, captureFreeggSession, startFreeggGithubOAuth } from "./browser.mjs"
 import { countResponsesModelTurns, countUserInputs, isPersonalUserInput, packResponsesHistory } from "./history.mjs"
 import { createTurnLimitCache, isTurnLimit, parseTurnFeedback, turnLimitScope } from "./turn-limits.mjs"
 import { inspectStreamTurnLimit } from "./stream-limits.mjs"
@@ -1169,9 +1169,18 @@ function freeggBrowserLogin(site) {
     const session = await openBrowserSession(`${origin}/sign-in`, {
       targetPrefix: `${origin}/`,
     })
+    // 自动驱动 OAuth 前置步骤（申请 state 并跳 GitHub）。失败不阻断:
+    // 用户仍可在页面里手动点「Continue with GitHub」,此时插件只做捕获。
+    let autoNote = ""
+    try {
+      await startFreeggGithubOAuth({ ...session, origin })
+      autoNote = "已自动跳转 GitHub 授权页"
+    } catch (error) {
+      autoNote = `自动跳转未完成（${String(error?.message ?? error).slice(0, 200)}），请在页面里手动点击 GitHub 登录`
+    }
     return {
       url: "",
-      instructions: `在刚打开的浏览器窗口里用 GitHub 登录 FreeGG（${new URL(origin).host}），完成后插件自动接手。`,
+      instructions: `在刚打开的浏览器窗口里完成 GitHub 登录 FreeGG（${new URL(origin).host}）。${autoNote} 完成后插件自动接手。`,
       method: "auto",
       opened: true,
       callback: async () => {

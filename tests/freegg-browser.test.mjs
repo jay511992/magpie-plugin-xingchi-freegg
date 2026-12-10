@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { captureFreeggSession } from '../browser.mjs';
+import { captureFreeggSession, startFreeggGithubOAuth } from '../browser.mjs';
 
 class FakeWebSocket {
   static instances = [];
@@ -72,4 +72,58 @@ test('captureFreeggSession fails clearly when the cookie is missing', async t =>
     ),
     /Cookie/,
   );
+});
+
+test('startFreeggGithubOAuth drives state request and Page.navigate over CDP', async t => {
+  const stateReply = { status: 200, body: JSON.stringify({ success: true, data: { flow_token: 'flow-1' } }) };
+  FakeWebSocket.replies = {
+    'Runtime.evaluate': message => {
+      const expr = String(message.params?.expression ?? '');
+      if (expr.includes('readyState')) return { result: { result: { value: true } } };
+      if (expr.includes('/api/oauth/state')) return { result: { result: { value: stateReply } } };
+      if (expr.includes('/api/status')) return { result: { result: { value: 'client-123' } } };
+      return { result: { result: { value: null } } };
+    },
+    'Page.navigate': message => ({ result: { frameId: 'f', url: message.params?.url } }),
+  };
+  const original = globalThis.WebSocket;
+  globalThis.WebSocket = FakeWebSocket;
+  t.after(() => { globalThis.WebSocket = original; });
+  const navigated = [];
+  const cdpTargetImpl = async () => ({ webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/fake' });
+  const url = await startFreeggGithubOAuth(
+    { port: 9222, origin: 'https://freegg.app' },
+    {
+      pollMs: 1,
+      WebSocketImpl: FakeWebSocket,
+      cdpTargetImpl: async (port, prefix) => {
+        navigated.push(prefix);
+        return cdpTargetImpl();
+      },
+    },
+  );
+  assert.equal(url, 'https://github.com/login/oauth/authorize?client_id=client-123&state=flow-1&scope=user%3Aemail');
+  assert.ok(FakeWebSocket.sent.some(m => m.method === 'Page.navigate' && m.params.url === url));
+  assert.ok(FakeWebSocket.sent.some(m => m.method === 'Runtime.evaluate' && String(m.params.expression).includes('/api/oauth/state')));
+});
+
+test('startFreeggGithubOAuth surfaces the site error instead of waiting', async t => {
+  FakeWebSocket.replies = {
+    'Runtime.evaluate': message => {
+      const expr = String(message.params?.expression ?? '');
+      if (expr.includes('readyState')) return { result: { result: { value: true } } };
+      if (expr.includes('/api/oauth/state')) {
+        return { result: { result: { value: { status: 403, body: JSON.stringify({ success: false, message: 'State parameter is empty or mismatched' }) } } } };
+      }
+      return { result: { result: { value: null } } };
+    },
+  };
+  const original = globalThis.WebSocket;
+  globalThis.WebSocket = FakeWebSocket;
+  t.after(() => { globalThis.WebSocket = original; });
+  const error = await startFreeggGithubOAuth(
+    { port: 9222, origin: 'https://freegg.app' },
+    { pollMs: 1, WebSocketImpl: FakeWebSocket, cdpTargetImpl: fakeTarget },
+  ).catch(e => e);
+  assert.match(error.message, /State parameter/);
 });

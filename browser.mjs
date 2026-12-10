@@ -456,3 +456,73 @@ export async function captureFreeggSession(
     user: bundle.user ?? null,
   }
 }
+
+// 站点登录页的「GitHub 登录」按钮会先调登出、再申请 OAuth state、最后跳转,
+// 任一步失败它只弹「启动 GitHub 登录失败」,插件侧只能盲等超时。插件自己
+// 驱动这三步:页面就绪后直接申请 flow_token(新 profile 无旧会话,跳过登出),
+// 并把页面导航到与站点构造完全一致的 GitHub 授权地址;失败时抛出站点原始
+// 错误,让 Magpie 立即收到原因而不是 5 分钟后才知道超时。
+export async function startFreeggGithubOAuth(
+  session,
+  {
+    readyTimeoutMs = 30_000,
+    pollMs = 500,
+    WebSocketImpl = globalThis.WebSocket,
+    cdpTargetImpl = cdpTarget,
+  } = {},
+) {
+  const origin = String(session?.origin ?? "https://freegg.app").replace(/\/+$/, "")
+  const port = Number(session?.port)
+  if (!Number.isFinite(port) || port <= 0) throw new Error("FreeGG 登录会话缺少调试端口")
+  const deadline = Date.now() + readyTimeoutMs
+  while (Date.now() < deadline) {
+    const ready = await evalOnPage().catch(() => null)
+    if (ready === true) break
+    await new Promise((resolve) => setTimeout(resolve, pollMs))
+  }
+
+  const stateResult = await evalOnPage(
+    `fetch("/api/oauth/state",{method:"POST",credentials:"include",headers:{"Content-Type":"application/json"},body:JSON.stringify({provider:"github",intent:"login"})}).then(async r => ({status:r.status, body: await r.text()})).catch(e => ({status:0, body:String(e&&e.message||e)}))`,
+  )
+  let payload = null
+  try {
+    payload = JSON.parse(stateResult?.body ?? "")
+  } catch {}
+  const flowToken = payload?.data?.flow_token ?? (typeof payload?.data === "string" ? payload.data : "")
+  if (stateResult?.status !== 200 || !flowToken) {
+    const reason = payload?.message || stateResult?.body || `HTTP ${stateResult?.status ?? 0}`
+    throw new Error(`FreeGG 无法启动 GitHub 登录(${reason})`)
+  }
+
+  const clientId = await evalOnPage(
+    `fetch("/api/status").then(r=>r.json()).then(j => j.data?.github_client_id ?? "")`,
+  )
+  if (!clientId) throw new Error("FreeGG 未返回 github_client_id,无法启动 GitHub 登录")
+
+  const authorizeUrl =
+    `https://github.com/login/oauth/authorize?client_id=${encodeURIComponent(clientId)}` +
+    `&state=${encodeURIComponent(flowToken)}&scope=${encodeURIComponent("user:email")}`
+  const target = await cdpTargetImpl(port, `${origin}/`)
+  if (!target?.webSocketDebuggerUrl) throw new Error("FreeGG 登录页已关闭,无法跳转 GitHub")
+  await cdpCommand(
+    target.webSocketDebuggerUrl,
+    "Page.navigate",
+    { url: authorizeUrl },
+    5000,
+    WebSocketImpl,
+  )
+  return authorizeUrl
+
+  async function evalOnPage(expression = "document.readyState === 'complete' || document.readyState === 'interactive'", timeout = 10000) {
+    const pageTarget = await cdpTargetImpl(port, `${origin}/`)
+    if (!pageTarget?.webSocketDebuggerUrl) throw new Error("未找到 FreeGG 登录页")
+    const result = await cdpCommand(
+      pageTarget.webSocketDebuggerUrl,
+      "Runtime.evaluate",
+      { expression, awaitPromise: true, returnByValue: true },
+      timeout,
+      WebSocketImpl,
+    )
+    return result?.result?.value
+  }
+}
