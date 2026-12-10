@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-xingchi-freegg",
-  "version": "0.13.6",
+  "version": "0.13.7",
   "description": "Xingchi 多站点 Magpie 插件：九个独立供应商，新增雍和AI 余额、模型目录与签到",
   "type": "module",
   "main": "./index.mjs",

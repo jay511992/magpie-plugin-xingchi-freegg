@@ -253,7 +253,9 @@ export async function createFreeggPlugin(input = {}, options = {}, { fetchImpl: 
     if (!preferred?.id) return undefined;
     const detail = await callJsonMethod(`/api/token/${preferred.id}/key`, { token, signal, method: 'POST' });
     const key = typeof detail === 'string' ? detail : detail?.key;
-    if (typeof key !== 'string' || !key.startsWith('sk-')) return undefined;
+    // FreeGG 的令牌 Key 是站点自定义前缀(实测 JqyQ…,48 字符),不一定是
+    // sk-。只拒绝明显打码(带 * )或过短的值。
+    if (typeof key !== 'string' || key.length < 20 || key.includes('*')) return undefined;
     return key;
   }
 
