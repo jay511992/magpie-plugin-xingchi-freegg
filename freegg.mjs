@@ -88,6 +88,11 @@ export async function createFreeggPlugin(input = {}, options = {}, { fetchImpl: 
     } catch {
       throw new SiteError(signal?.aborted ? 'cancelled' : 'error');
     }
+    if (response.status === 429) {
+      const retryAfter = Number(response.headers.get('retry-after'));
+      const wait = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : 60;
+      throw new SiteError('error', `FreeGG 站点限流,请约 ${wait} 秒后重试`);
+    }
     if (response.status === 401) throw new SiteError('needs_login');
     if (response.status === 403) throw new SiteError('needs_attention');
     let body;

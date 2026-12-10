@@ -91,6 +91,10 @@ async function fixture(t, initial = {}) {
       return reply(response, { success: true, data: { items: tokens, total: tokens.length } });
     }
     if (/^\/api\/token\/\d+\/key$/.test(path) && request.method === 'POST') {
+      if (state.keyRateLimited) {
+        response.setHeader('retry-after', String(state.keyRateLimited));
+        return reply(response, { success: false, message: 'rate limited' }, 429);
+      }
       const id = Number(path.split('/')[3]);
       const token = (state.tokens ?? []).find(entry => entry.id === id);
       if (!token) return reply(response, { success: false, message: 'not found' }, 404);
@@ -370,4 +374,19 @@ test('FreeGG oauth models skip disabled or expired tokens and report the empty r
   assert.ok(f.state.requests.some(request => request.path === '/api/token/3/key'));
   assert.ok(!f.state.requests.some(request => request.path === '/api/token/1/key'));
   assert.ok(!f.state.requests.some(request => request.path === '/api/token/2/key'));
+});
+
+test('FreeGG oauth models surface the key rate limit with retry seconds', async t => {
+  const f = await fixture(t, {
+    tokens: [{ id: 9, status: 1, key: 'masked', fullKey: API_KEY, expired_time: -1 }],
+    keyRateLimited: 257,
+  });
+  const oauthAuth = {
+    type: 'oauth', refresh: REFRESH_COOKIE, expires: Date.now() + 3600_000,
+    access: ACCESS_TOKEN, accountId: '51', metadata: { externalId: '51' },
+  };
+  f.state.latestAuth = oauthAuth;
+  const error = await f.plugin.provider.models({}, { auth: oauthAuth }).catch(e => e);
+  assert.match(error?.message ?? '', /257|限流/);
+  assert.equal(error?.code ?? error?.name, 'error');
 });
