@@ -396,6 +396,7 @@ export async function captureFreeggSession(
   {
     timeoutMs = 5 * 60 * 1000,
     pollMs = 1000,
+    refreshRetryMs = 15_000,
     WebSocketImpl = globalThis.WebSocket,
     cdpTargetImpl = cdpTarget,
   } = {},
@@ -407,51 +408,84 @@ export async function captureFreeggSession(
   const deadline = Date.now() + timeoutMs
   let bundle = null
   let pageTarget = null
+  let cookieValue = null
+  let refreshBlocker = null
+  let nextRefreshAt = 0
   while (Date.now() < deadline) {
     const target = await cdpTargetImpl(port, `${origin}/`)
     if (target?.webSocketDebuggerUrl) {
+      // 先看浏览器 Cookie 是否已出现 new_api_refresh:GitHub 授权完成后
+      // 服务端会立刻 Set-Cookie。这一步不请求站点接口,不会触发限流。
       try {
-        const result = await cdpCommand(
+        const cookieResult = await cdpCommand(
           target.webSocketDebuggerUrl,
-          "Runtime.evaluate",
-          {
-            expression:
-              'fetch("/api/user/auth/refresh",{method:"POST",credentials:"include"}).then(r=>r.json()).catch(e=>({error:String(e&&e.message||e)}))',
-            awaitPromise: true,
-            returnByValue: true,
-          },
-          8000,
+          "Network.getCookies",
+          { urls: [`${origin}/`] },
+          5000,
           WebSocketImpl,
         )
-        const value = result?.result?.value
-        const data = value?.success === true ? value.data : null
-        if (data?.access_token && data?.session?.expires_at) {
-          bundle = data
-          pageTarget = target
-          break
+        const seen = (cookieResult?.cookies ?? []).find(
+          (entry) => entry.name === "new_api_refresh" && typeof entry.value === "string" && entry.value,
+        )
+        if (seen?.value && seen.value !== cookieValue) {
+          cookieValue = seen.value
+          // 登录完成,做一次确认性续期:拿 access bundle 并让服务端轮换 cookie。
+          if (Date.now() >= nextRefreshAt) {
+            nextRefreshAt = Date.now() + refreshRetryMs
+            refreshBlocker = null
+            try {
+              const result = await cdpCommand(
+                target.webSocketDebuggerUrl,
+                "Runtime.evaluate",
+                {
+                  expression:
+                    'fetch("/api/user/auth/refresh",{method:"POST",credentials:"include"}).then(r=>r.json()).catch(e=>({error:String(e&&e.message||e)}))',
+                  awaitPromise: true,
+                  returnByValue: true,
+                },
+                8000,
+                WebSocketImpl,
+              )
+              const value = result?.result?.value
+              const data = value?.success === true ? value.data : null
+              if (data?.access_token && data?.session?.expires_at) {
+                bundle = data
+                pageTarget = target
+                break
+              }
+              refreshBlocker = value?.message ?? value?.error ?? "续期未确认"
+            } catch (error) {
+              refreshBlocker = String(error?.message ?? error)
+            }
+          }
         }
       } catch {
-        // 页面还在 GitHub 授权跳转中，继续等。
+        // 页面跳转中,下一轮再读。
       }
     }
-    await new Promise((resolve) => setTimeout(resolve, pollMs))
+    if (!bundle && refreshBlocker && Date.now() >= deadline - 1000) {
+      throw new Error(`FreeGG 登录确认失败:${refreshBlocker}`)
+    }
+    if (!bundle) {
+      await new Promise((resolve) => setTimeout(resolve, pollMs))
+    }
   }
-  if (!bundle) throw new Error("登录超时了，请重新发起登录")
-  if (!pageTarget?.webSocketDebuggerUrl) throw new Error("FreeGG 登录页已关闭，请重新登录")
-  const cookieResult = await cdpCommand(
+  if (!bundle) throw new Error("登录超时了,请重新发起登录")
+  if (!pageTarget?.webSocketDebuggerUrl) throw new Error("FreeGG 登录页已关闭,请重新登录")
+  const cookieResult2 = await cdpCommand(
     pageTarget.webSocketDebuggerUrl,
     "Network.getCookies",
     { urls: [`${origin}/api/user/auth/refresh`] },
     5000,
     WebSocketImpl,
   )
-  const cookie = (cookieResult?.cookies ?? []).find(
+  const rotated = (cookieResult2?.cookies ?? []).find(
     (entry) => entry.name === "new_api_refresh" && typeof entry.value === "string" && entry.value,
   )
-  if (!cookie) throw new Error("未能读取 FreeGG 会话 Cookie，请重新登录")
+  if (!rotated) throw new Error("未能读取 FreeGG 会话 Cookie,请重新登录")
   return {
     access: bundle.access_token,
-    refresh: cookie.value,
+    refresh: rotated.value,
     expires: Number(bundle.session.expires_at) * 1000,
     user: bundle.user ?? null,
   }
