@@ -1,6 +1,6 @@
-# Xingchi 多站点 + FreeGG
+# 公益站管理
 
-在 Magpie 中用一个插件管理九个供应商。基于 `magpie-plugin-xingchi@0.11.0`，保留原有七个供应商及其多账号、浏览器登录、模型分组、余额、签到和协议处理，并支持 FreeGG 与雍和AI。
+Magpie 插件「公益站管理」（`magpie-plugin-xingchi-freegg`）：用一个插件管理九个公益站点供应商。基于 `magpie-plugin-xingchi@0.11.0`，保留原有七个供应商及其多账号、浏览器登录、模型分组、余额、签到和协议处理，并支持 FreeGG 与雍和AI。
 
 ## 安装
 
@@ -104,7 +104,7 @@ magpie plugin options magpie-plugin-xingchi-freegg '{"historyPacking":true,"pres
 
 `bufferChatflowsStream` 已移除，旧配置中保留该字段也会被忽略。
 
-对话请求的 User-Agent 一律交给 ua-switcher 插件注入，本插件不再改写、也不再做 403 回退重试。本插件直发的面板请求、模型目录、工具探测与签到统一带 Codex CLI 同款 UA（OS/架构段按本机动态拼装，与 ua-switcher 的 codex 档一致）；`userAgent` 可覆盖为任意完整 UA 字符串。顶层 `baseUrl`、`panelBaseUrl` 仍只覆盖 Xingchi，不会改道其他站点。
+对话请求的 User-Agent 一律交给 ua-switcher 插件注入，本插件不再改写、也不再做 403 回退重试。本插件直发的面板请求、模型目录、工具探测与签到统一带 Codex CLI 同款 UA（OS/架构段按本机动态拼装，与 ua-switcher 的 codex 档一致）；`userAgent` 可在 Magpie 的插件选项里直接改（默认 `codex`），可选 `codex`、`opencode`、`claude`、`cline`、`cursor`、`omp`、`pi`、`kilo`、`roo` 或完整 UA 字符串。顶层 `baseUrl`、`panelBaseUrl` 仍只覆盖 Xingchi，不会改道其他站点。
 
 FreeGG 地址可单独设置为 `sites.freegg` 的 `panelBaseUrl`、`apiBaseUrl`、`baseUrl`；地址须为 HTTPS，本机测试可用 loopback HTTP。
 
@@ -144,6 +144,10 @@ Windows 打包脚本生成 npm TGZ、ZIP 和可安装目录，位置记录在 `d
 - [ ] 用户允许实际领取后，核对雍和AI 签到到账与当天再次签到的已领取状态；开启每日签到后核对次日调度。
 
 ## 更新说明
+
+### 0.14.3 · 2026-12-10
+
+- 插件显示名改为「公益站管理」；`userAgent` 进入 Magpie 插件选项编辑器（默认 `codex`），恢复 `opencode` 等预设名映射，预设名与完整 UA 字符串均可直接填写。
 
 ### 0.14.2 · 2026-12-10
 

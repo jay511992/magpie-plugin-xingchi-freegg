@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 
-import { CODEX_FINGERPRINT_HEADERS, CODEX_USER_AGENT } from './ua.mjs';
+import { CODEX_FINGERPRINT_HEADERS, resolveBlindUserAgent } from './ua.mjs';
 
 const ORIGIN = 'https://freegg.app';
 const icon = `data:image/png;base64,${readFileSync(new URL('./icons/128.png', import.meta.url)).toString('base64')}`;
@@ -61,7 +61,7 @@ function modelEntry(model, baseUrl) {
 export async function createFreeggPlugin(input = {}, options = {}, { fetchImpl: fetchOverride, browserLogin } = {}) {
   const site = siteUrls(options);
   const fetchImpl = fetchOverride ?? fetch;
-  const blindUserAgent = String(options?.userAgent ?? '').trim() || CODEX_USER_AGENT;
+  const blindUserAgent = resolveBlindUserAgent(options?.userAgent);
   const queues = new Map();
 
   function serial(key, work) {

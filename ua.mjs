@@ -23,8 +23,22 @@ export const CODEX_FINGERPRINT_HEADERS = {
   "session-id": CODEX_SESSION_ID,
 }
 
-// 预设仅保留透传通道：预设名或完整 UA 透传给盲区请求；其余一律 Codex CLI。
+// 预设名映射成完整 UA（客户端名与版本格式取自客户端本身）；其他非空值
+// 按完整 UA 字符串透传，空值默认 Codex CLI。
+export const UA_PRESETS = {
+  codex: CODEX_USER_AGENT,
+  opencode: "opencode/1.19.6",
+  claude: "claude-cli/2.1.327 (external, cli)",
+  cline: "Cline/3.0.74",
+  cursor: "Cursor/1.0.3",
+  omp: "omp/18.22.2",
+  pi: "pi/1.5.2 (darwin; node; arm64)",
+  kilo: "kilo-code/7.8.27",
+  roo: "Roo-Code/3.0.0",
+}
+
 export function resolveBlindUserAgent(option) {
   const value = String(option ?? "").trim()
-  return value || CODEX_USER_AGENT
+  if (!value) return CODEX_USER_AGENT
+  return UA_PRESETS[value.toLowerCase()] ?? value
 }

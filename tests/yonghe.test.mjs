@@ -98,6 +98,15 @@ test('Yonghe web-token login keeps its own origin, identity and panel UI header'
   assert.equal(f.state.requests.filter(request => request.method === 'POST').length, 0);
 });
 
+test('Yonghe maps the userAgent preset opencode to a full client UA for blind requests', async t => {
+  const f = await fixture(t, {}, { baseUrl: 'https://example.invalid/v1', panelBaseUrl: 'https://example.invalid',
+    userAgent: 'opencode' });
+  const method = f.plugin.auth.methods.find(entry => entry.label.includes('网页令牌'));
+  const result = await method.authorize({ accessToken: TOKEN, apiKey: API_KEY });
+  assert.equal(result.type, 'success');
+  assert.ok(f.state.requests.every(request => request.userAgent === 'opencode/1.19.6'));
+});
+
 test('Yonghe maps widget fields and claims once with its panel token rather than the model key', async t => {
   const f = await fixture(t);
   const result = await f.plugin.auth.checkin(async () => f.auth);

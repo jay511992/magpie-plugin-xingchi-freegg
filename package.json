@@ -1,7 +1,7 @@
 {
   "name": "magpie-plugin-xingchi-freegg",
-  "version": "0.14.2",
-  "description": "Xingchi 多站点 Magpie 插件：九个独立供应商，新增雍和AI 余额、模型目录与签到",
+  "version": "0.14.3",
+  "description": "公益站管理：Xingchi 多站点 + FreeGG + 雍和AI 九个独立供应商的 Magpie 插件",
   "type": "module",
   "main": "./index.mjs",
   "scripts": {
@@ -39,6 +39,7 @@
     "openminds",
     "freegg",
     "yonghe",
+    "公益站管理",
     "provider",
     "checkin",
     "magpie-plugin"
@@ -54,13 +55,14 @@
   "homepage": "https://github.com/jay511992/magpie-plugin-xingchi-freegg#readme",
   "magpie": {
     "icon": "https://raw.githubusercontent.com/jay511992/magpie-plugin-xingchi-freegg/main/icon.svg",
-    "name": "Xingchi 多站点 + FreeGG + 雍和AI",
+    "name": "公益站管理",
     "summary": {
       "en": "Nine providers in one plugin: Xingchi, ChatflowsAI, OmniAI, Apifuli, Apikey Casa, Qingxiang, OpenMinds, FreeGG, and Yonghe AI.",
       "zh": "星驰、ChatflowsAI、OmniAI、Apifuli、Apikey Casa、轻享AI、OpenMinds、FreeGG、雍和AI 九个独立供应商；雍和AI 支持余额、模型目录与签到。"
     },
     "maxConcurrency": 4,
     "options": {
+      "userAgent": "codex",
       "historyPacking": true,
       "preserveMax": true,
       "codexAutoHandoff": false,
