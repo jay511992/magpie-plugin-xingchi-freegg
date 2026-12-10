@@ -36,7 +36,6 @@ import { createTurnLimitCache, isTurnLimit, parseTurnFeedback, turnLimitScope } 
 import { inspectStreamTurnLimit } from "./stream-limits.mjs"
 import { SITES, resolveSite, siteAccount } from "./sites.mjs"
 import { createFreeggPlugin } from "./freegg.mjs"
-import { createAjaxwsPlugin } from "./ajaxws.mjs"
 
 const BASE_URL = SITES.xingchi.baseUrl
 const OPENMINDS_ORIGIN = new URL(SITES.openminds.panelSite).origin
@@ -2625,20 +2624,6 @@ export const YonghePlugin = (input, options = {}) =>
 
 export const FreeggPlugin = (input, options = {}) =>
   createFreeggPlugin(input, options)
-
-// AjaxWS 是 New API；面板令牌与模型 Key 独立，不走 Sub2API 登录和分组。
-export const AjaxwsPlugin = (input, options = {}) =>
-  createAjaxwsPlugin(input, options, {
-    modelEntry(model, baseUrl) {
-      const spec = MODELS[model.id] ?? CLAUDE_OPUS_MODELS[model.id] ?? {
-        name: model.display_name ?? model.id, context: 128000, output: 32768, efforts: [],
-      }
-      return wireEntry(modelEntry(spec, model.id), {
-        baseUrl, name: model.display_name ?? spec.name,
-        reasoning: spec.efforts.length > 0,
-      })
-    },
-  })
 
 // 星驰供应商；旧版合并供应商保存的带 metadata.site 账号仍按原站点路由，
 // 这些账号的凭据写回 xingchi，不迁移、不丢失。

@@ -25,12 +25,12 @@ async function runtime() {
   } catch {}
 }
 
-test('Magpie loads all ten providers and persists FreeGG, OpenMinds and AjaxWS through login, models, claims and restart', { timeout: 60000 }, async t => {
+test('Magpie loads all nine providers and persists FreeGG and OpenMinds through login, models, claims and restart', { timeout: 60000 }, async t => {
   const executable = await runtime();
   if (!executable) return t.skip('Set MAGPIE_HOST and MAGPIE_BUN to run the installed Magpie host');
   const output = process.env.MAGPIE_TEST_OUTPUT ?? tmpdir();
   await mkdir(output, { recursive: true });
-  const directory = await mkdtemp(join(output, 'magpie-ten-provider-'));
+  const directory = await mkdtemp(join(output, 'magpie-nine-provider-'));
   const authPath = join(directory, 'fixture-accounts.json');
   const pluginPath = process.env.MAGPIE_PLUGIN_UNDER_TEST ?? fileURLToPath(new URL('../', import.meta.url));
   const preload = fileURLToPath(new URL('./fixtures/route-fetch.mjs', import.meta.url));
@@ -43,8 +43,6 @@ test('Magpie loads all ten providers and persists FreeGG, OpenMinds and AjaxWS t
   const traffic = [];
   let claimPosts = 0;
   let refreshPosts = 0;
-  let ajaxwsPosts = 0;
-  let ajaxwsChecked = false;
   let expired = false;
   const server = createServer(async (request, response) => {
     try {
@@ -65,23 +63,6 @@ test('Magpie loads all ten providers and persists FreeGG, OpenMinds and AjaxWS t
       if (source === 'https://openminds.one') {
         assert.equal(request.headers['x-user-ui-request'], path.startsWith('/api/v1/') ? '1' : undefined);
         if (expired && authorization === token(1) && path.startsWith('/api/v1/')) return json({ code: 401 }, 401);
-      }
-      if (source === 'https://ai.ajaxws.xyz') {
-        if (path === '/api/token/') return json({ success: true, data: { items: [], total: 0 } });
-        if (path === '/api/user/self') return json({ success: true, data: {
-          id: authorization === token('ajaxws-panel') ? 61 : 62, username: 'ajaxws-fixture', quota: 3750000,
-        } });
-        if (path === '/api/status') return json({ success: true,
-          data: { checkin_enabled: true, quota_per_unit: 250000, quota_display_type: 'USD' } });
-        if (path === '/api/user/checkin') {
-          if (request.method === 'POST') {
-            assert.equal(authorization, token('ajaxws-combined'));
-            ajaxwsPosts++;
-            ajaxwsChecked = true;
-            return json({ success: true, data: { quota_awarded: 1250000, checkin_date: '2026-12-09' } });
-          }
-          return json({ success: true, data: { enabled: true, stats: { checked_in_today: ajaxwsChecked } } });
-        }
       }
       if (path === '/api/user/self') return json({ success: true, data: { id: 51, username: 'freegg-fixture', quota: 3750000 } });
       if (path === '/api/status') return json({ success: true, data: { checkin_enabled: false, quota_per_unit: 250000 } });
@@ -127,7 +108,7 @@ test('Magpie loads all ten providers and persists FreeGG, OpenMinds and AjaxWS t
   });
   await new Promise(done => server.listen(0, '127.0.0.1', done));
   const origin = `http://127.0.0.1:${server.address().port}`;
-  const suppliers = ['xingchi', 'chatflowsai', 'omniai', 'apifuli', 'apikey-casa', 'qingxiang', 'openminds', 'freegg', 'yonghe', 'ajaxws'];
+  const suppliers = ['xingchi', 'chatflowsai', 'omniai', 'apifuli', 'apikey-casa', 'qingxiang', 'openminds', 'freegg', 'yonghe'];
   const hosts = [];
   const logs = [];
   const launch = async () => {
@@ -234,26 +215,6 @@ test('Magpie loads all ten providers and persists FreeGG, OpenMinds and AjaxWS t
   const freeggKeyMethod = freegg.methods.findIndex(method => method.label.includes('模型 API Key'));
   assert.equal((await host.rpc('apiKey', { provider: 'freegg', method: freeggKeyMethod, inputs: { apiKey: key('freegg') } })).ok, true);
 
-  const ajaxws = providers.find(provider => provider.id === 'ajaxws');
-  assert.ok(ajaxws.methods.some(method => method.type === 'oauth' && method.label.includes('浏览器登录')));
-  const ajaxwsSession = ajaxws.methods.findIndex(method => method.label.includes('已有面板令牌'));
-  const ajaxwsPanel = await host.rpc('apiKey', { provider: 'ajaxws', method: ajaxwsSession,
-    inputs: { accessToken: token('ajaxws-panel') } });
-  assert.equal(ajaxwsPanel.ok, true, ajaxwsPanel.error);
-  const ajaxwsCombined = await host.rpc('apiKey', { provider: 'ajaxws', method: ajaxwsSession,
-    inputs: { accessToken: token('ajaxws-combined'), apiKey: key(1) } });
-  assert.equal(ajaxwsCombined.ok, true, ajaxwsCombined.error);
-  assert.notEqual(ajaxwsPanel.account, ajaxwsCombined.account);
-  for (const account of [ajaxwsPanel.account, ajaxwsCombined.account]) {
-    assert.equal((await host.rpc('usage', { provider: 'ajaxws', account })).balance, '15.00 USD');
-  }
-  assert.equal(ajaxwsPosts, 0);
-  const ajaxwsClaim = await host.rpc('checkin', { provider: 'ajaxws', account: ajaxwsCombined.account });
-  assert.equal(ajaxwsClaim.outcome, 'claimed');
-  assert.equal(ajaxwsClaim.credit, 5);
-  assert.equal((await host.rpc('checkin', { provider: 'ajaxws', account: ajaxwsCombined.account })).outcome, 'done');
-  assert.equal(ajaxwsPosts, 1);
-
   const openminds = providers.find(provider => provider.id === 'openminds');
   const webMethod = openminds.methods.findIndex(method => method.label.includes('网页令牌'));
   const accounts = [];
@@ -293,17 +254,8 @@ test('Magpie loads all ten providers and persists FreeGG, OpenMinds and AjaxWS t
   assert.equal(saved[accounts[0]].key, key(1));
   assert.equal(saved[accounts[1]].metadata.accessToken, token(2));
   assert.equal(saved[freeggAccount.account].panelToken, token('freegg'));
-  assert.equal(saved[ajaxwsPanel.account].panelToken, token('ajaxws-panel'));
-  assert.equal(saved[ajaxwsPanel.account].key, undefined);
-  assert.equal(saved[ajaxwsPanel.account].metadata.checkinOnly, true);
-  assert.equal(saved[ajaxwsCombined.account].panelToken, token('ajaxws-combined'));
-  assert.equal(saved[ajaxwsCombined.account].key, key(1));
-  assert.ok(saved[ajaxwsCombined.account].metadata.ajaxwsCheckin);
   expired = true;
   const restarted = await launch();
-  assert.equal((await restarted.rpc('usage', { provider: 'ajaxws', account: ajaxwsPanel.account })).balance, '15.00 USD');
-  assert.equal((await restarted.rpc('checkin', { provider: 'ajaxws', account: ajaxwsCombined.account })).outcome, 'done');
-  assert.equal(ajaxwsPosts, 1);
   assert.equal((await restarted.rpc('checkin', { provider: 'openminds', account: accounts[0] })).outcome, 'done');
   await restarted.stop();
   const restored = JSON.parse(await readFile(authPath, 'utf8'));
@@ -315,11 +267,10 @@ test('Magpie loads all ten providers and persists FreeGG, OpenMinds and AjaxWS t
   assert.equal(claimPosts, 1);
   await writeFile(join(directory, 'result.json'), JSON.stringify({
     passed: true, plugin: pluginPath, host: executable.host, bun: executable.bun,
-    providers: suppliers, claimPosts, refreshPosts, ajaxwsPosts,
-    verified: ['ten provider registration', 'ChatflowsAI tools and incomplete SSE with obsolete buffering enabled',
+    providers: suppliers, claimPosts, refreshPosts,
+    verified: ['nine provider registration', 'ChatflowsAI tools and incomplete SSE with obsolete buffering enabled',
       'ChatflowsAI cyber_policy survives host RPC without retry instructions or repeated upstream requests',
       'FreeGG wallet and model key', 'OpenMinds legacy API accounts',
-      'AjaxWS panel-only and combined account persistence, balance and single checkin through restart',
       'live model catalog', 'Responses tools and SSE', 'isolated accounts', 'claim once', 'restart and refresh persistence'],
   }, null, 2));
 });

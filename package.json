@@ -1,7 +1,7 @@
 {
   "name": "magpie-plugin-xingchi-freegg",
-  "version": "0.14.2",
-  "description": "Xingchi 多站点 Magpie 插件：十个独立供应商，新增 AjaxWS 浏览器登录、模型 API、余额与自动签到",
+  "version": "0.13.0",
+  "description": "Xingchi 多站点 Magpie 插件：九个独立供应商，新增雍和AI 余额、模型目录与签到",
   "type": "module",
   "main": "./index.mjs",
   "scripts": {
@@ -11,7 +11,6 @@
   "files": [
     "index.mjs",
     "freegg.mjs",
-    "ajaxws.mjs",
     "browser.mjs",
     "sites.mjs",
     "history.mjs",
@@ -39,7 +38,6 @@
     "openminds",
     "freegg",
     "yonghe",
-    "ajaxws",
     "provider",
     "checkin",
     "magpie-plugin"
@@ -55,10 +53,10 @@
   "homepage": "https://github.com/jay511992/magpie-plugin-xingchi-freegg#readme",
   "magpie": {
     "icon": "https://raw.githubusercontent.com/jay511992/magpie-plugin-xingchi-freegg/main/icon.svg",
-    "name": "Xingchi 多站点 + FreeGG + 雍和AI + AjaxWS",
+    "name": "Xingchi 多站点 + FreeGG + 雍和AI",
     "summary": {
-      "en": "Ten providers in one plugin: Xingchi, ChatflowsAI, OmniAI, Apifuli, Apikey Casa, Qingxiang, OpenMinds, FreeGG, Yonghe AI, and AjaxWS.",
-      "zh": "星驰、ChatflowsAI、OmniAI、Apifuli、Apikey Casa、轻享AI、OpenMinds、FreeGG、雍和AI、AjaxWS 十个独立供应商；AjaxWS 支持模型 API、余额与每日签到。"
+      "en": "Nine providers in one plugin: Xingchi, ChatflowsAI, OmniAI, Apifuli, Apikey Casa, Qingxiang, OpenMinds, FreeGG, and Yonghe AI.",
+      "zh": "星驰、ChatflowsAI、OmniAI、Apifuli、Apikey Casa、轻享AI、OpenMinds、FreeGG、雍和AI 九个独立供应商；雍和AI 支持余额、模型目录与签到。"
     },
     "maxConcurrency": 4,
     "options": {

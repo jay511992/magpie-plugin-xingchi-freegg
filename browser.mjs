@@ -118,10 +118,9 @@ export async function cdpTarget(port, targetPrefix) {
   }
 }
 
-export function cdpCommand(
+export function cdpEvaluate(
   webSocketUrl,
-  method,
-  params = {},
+  expression,
   timeout = 3000,
   WebSocketImpl = globalThis.WebSocket,
 ) {
@@ -139,22 +138,18 @@ export function cdpCommand(
       } catch {}
       reject(new Error("CDP timed out"))
     }, timeout)
-    const finish = callback => {
-      clearTimeout(timer)
-      try { ws.close() } catch {}
-      callback()
-    }
     ws.onopen = () => {
       ws.send(
         JSON.stringify({
           id: 1,
-          method,
-          params,
+          method: "Runtime.evaluate",
+          params: { expression, returnByValue: true },
         }),
       )
     }
     ws.onerror = () => {
-      finish(() => reject(new Error("CDP connection failed")))
+      clearTimeout(timer)
+      reject(new Error("CDP connection failed"))
     }
     ws.onmessage = (event) => {
       let message
@@ -164,23 +159,27 @@ export function cdpCommand(
         return
       }
       if (message.id !== 1) return
+      clearTimeout(timer)
+      try {
+        ws.close()
+      } catch {}
       if (message.error) {
-        finish(() => reject(new Error(message.error.message || "CDP evaluation failed")))
+        reject(new Error(message.error.message || "CDP evaluation failed"))
         return
       }
-      finish(() => resolve(message.result))
+      if (message.result?.exceptionDetails) {
+        const details = message.result.exceptionDetails
+        const text =
+          details.exception?.description ||
+          details.exception?.value ||
+          details.text ||
+          "CDP evaluation failed"
+        reject(Object.assign(new Error(String(text)), { fatal: true }))
+        return
+      }
+      resolve(message.result?.result?.value)
     }
   })
-}
-
-export async function cdpEvaluate(webSocketUrl, expression, timeout = 3000, WebSocketImpl = globalThis.WebSocket) {
-  const result = await cdpCommand(webSocketUrl, "Runtime.evaluate", { expression, returnByValue: true }, timeout, WebSocketImpl)
-  if (result?.exceptionDetails) {
-    const details = result.exceptionDetails
-    const text = details.exception?.description || details.exception?.value || details.text || "CDP evaluation failed"
-    throw Object.assign(new Error(String(text)), { fatal: true })
-  }
-  return result?.result?.value
 }
 
 export function waitForExit(child, timeoutMs) {
@@ -280,19 +279,6 @@ export async function openBrowserSession(
   const session = {
     profilePath: profileDir,
     close,
-    isActive: () => !closed && !exited,
-    async command(method, params) {
-      const target = await cdpTarget(port, targetPrefix)
-      if (!target?.webSocketDebuggerUrl) return null
-      const result = await cdpCommand(target.webSocketDebuggerUrl, method, params)
-      if (result?.error) throw Object.assign(new Error(result.error.message || "CDP command failed"), { code: result.error.code })
-      if (result?.exceptionDetails) {
-        const details = result.exceptionDetails
-        const text = details.exception?.description || details.exception?.value || details.text || "CDP command failed"
-        throw Object.assign(new Error(String(text)), { fatal: true })
-      }
-      return result
-    },
     async evaluate(expression) {
       const target = await cdpTarget(port, targetPrefix)
       if (!target?.webSocketDebuggerUrl) return null
