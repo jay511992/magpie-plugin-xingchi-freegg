@@ -99,7 +99,7 @@ copy(JSON.stringify({
 - 原七站与雍和AI 的模型规格和推理选项沿用基底；雍和AI 不发送工具能力探测请求，也暂不向 Magpie 声明模型支持工具调用。FreeGG 仅使用实时目录，通用规格为 `128000` 上下文、`32768` 输出。实际能力与额度以上游为准。
 
 ```sh
-magpie plugin options magpie-plugin-xingchi-freegg '{"userAgent":"opencode","historyPacking":true,"preserveMax":true,"codexAutoHandoff":false,"codexAutoOpen":true}'
+magpie plugin options magpie-plugin-xingchi-freegg '{"historyPacking":true,"preserveMax":true,"codexAutoHandoff":false,"codexAutoOpen":true}'
 ```
 
 `bufferChatflowsStream` 已移除，旧配置中保留该字段也会被忽略。
@@ -142,5 +142,19 @@ Windows 打包脚本生成 npm TGZ、ZIP 和可安装目录，位置记录在 `d
 - [ ] 网页会话过期后续期仍属于同一账号，模型 Key 保持正确；保持 Magpie 运行，核对次日调度。
 - [ ] 雍和AI 账号独立显示余额和签到状态；刷新模型目录不产生模型生成请求，余额刷新不提交签到。
 - [ ] 用户允许实际领取后，核对雍和AI 签到到账与当天再次签到的已领取状态；开启每日签到后核对次日调度。
+
+## 更新说明
+
+### 0.14.2 · 2026-12-10
+
+- 盲区直发请求（面板、余额、签到、模型目录、工具探测）补齐 Codex CLI 的三个指纹头：`originator: codex_cli_rs`、`x-codex-window-id`、`session-id`。窗口 UUID 在插件加载时生成一次，生命周期内不变，与真实 Codex CLI 行为一致；开启 `codex_cli_only` 严格指纹校验的网关也能通过。
+
+### 0.14.1 · 2026-12-10
+
+- 盲区直发请求统一改用 Codex CLI 同款 UA（`codex_cli_rs/…`，OS/架构/终端段按本机动态拼装，与 ua-switcher 的 codex 档格式一致）；九个供应商共用实现，`userAgent` 仍可覆盖为任意完整 UA 字符串。
+
+### 0.14.0 · 2026-12-10
+
+- 对话请求的 User-Agent 与 403 回退重试整体移除，交给 ua-switcher 插件的 chat 请求头注入接管；`userAgent` 选项不再影响对话请求，只作用于盲区直发请求。
 
 来源与 MIT 许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 和 [LICENSE](LICENSE)。
