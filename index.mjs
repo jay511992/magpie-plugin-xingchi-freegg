@@ -1171,7 +1171,7 @@ function freeggBrowserLogin(site) {
     })
     return {
       url: "",
-      instructions: `在刚打开的浏览器窗口里用 GitHub 登录 FreeGG（${new URL(site).host}），完成后插件自动接手。`,
+      instructions: `在刚打开的浏览器窗口里用 GitHub 登录 FreeGG（${new URL(origin).host}），完成后插件自动接手。`,
       method: "auto",
       opened: true,
       callback: async () => {

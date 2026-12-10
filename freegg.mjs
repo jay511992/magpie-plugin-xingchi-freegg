@@ -340,7 +340,10 @@ export async function createFreeggPlugin(input = {}, options = {}, { fetchImpl: 
   const methods = [
     ...(typeof browserLogin === 'function' ? [{
       id: 'github', type: 'oauth', label: 'FreeGG GitHub 登录（每日补贴）',
-      authorize: async () => await browserLogin(site),
+      authorize: async () => {
+        const start = await browserLogin(site);
+        return typeof start === 'function' ? await start() : start;
+      },
     }] : []),
     {
       id: 'session', type: 'api', label: 'FreeGG 长期只读令牌（余额）',
