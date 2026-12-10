@@ -22,7 +22,8 @@ async function fixture(t, { factory = ChatflowsAIPlugin, options = {}, prefix = 
   const server = createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
-    requests.push({ authorization: request.headers.authorization, body: JSON.parse(Buffer.concat(chunks).toString()) });
+    requests.push({ authorization: request.headers.authorization, userAgent: request.headers['user-agent'],
+      body: JSON.parse(Buffer.concat(chunks).toString()) });
     upstream = response;
     if (status !== 200) {
       response.writeHead(status, { 'content-type': 'application/json' });
@@ -156,6 +157,16 @@ test('explicit cyber_policy takes precedence over client and max-effort retries'
   assert.equal(body.error.code, 'cyber_policy');
   assert.doesNotMatch(body.error.message, /重试|retry/i);
   assert.equal(f.requests.length, 1);
+});
+
+test('ChatflowsAI leaves chat User-Agent to ua-switcher and returns 403 client_not_allowed unchanged', async t => {
+  const f = await fixture(t, { status: 403,
+    error: { error: { code: 'client_not_allowed', message: 'client not allowed' } } });
+  const response = await f.request();
+  assert.equal(response.status, 403);
+  assert.deepEqual(await response.json(), { error: { code: 'client_not_allowed', message: 'client not allowed' } });
+  assert.equal(f.requests.length, 1);
+  assert.notEqual(f.requests[0].userAgent, 'opencode/1.19.6');
 });
 
 test('legacy ChatflowsAI accounts report cyber_policy through the same terminal path', async t => {

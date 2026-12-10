@@ -93,7 +93,7 @@ copy(JSON.stringify({
 
 ## 原有协议与对话能力继续保留
 
-- 原七站保留 Responses 协议改写、UA 预设、模型分组与倍率、实时目录和工具能力探测。目录刷新可能发出小型模型探测请求，消耗以站点计费为准。
+- 原七站保留 Responses 协议改写、模型分组与倍率、实时目录和工具能力探测。目录刷新可能发出小型模型探测请求，消耗以站点计费为准。
 - Xingchi 等启用对话限制的站点保留动态轮次学习、原文历史封装和高预算下的追加式冻结。Apifuli、Apikey Casa、轻享AI、OpenMinds、雍和AI 不启用轮次学习与历史封装。
 - ChatflowsAI 保留每会话滚动一小时 100 次用户输入限制；回复按流式增量转发，不等待整段回复结束。
 - 原七站与雍和AI 的模型规格和推理选项沿用基底；雍和AI 不发送工具能力探测请求，也暂不向 Magpie 声明模型支持工具调用。FreeGG 仅使用实时目录，通用规格为 `128000` 上下文、`32768` 输出。实际能力与额度以上游为准。
@@ -104,7 +104,7 @@ magpie plugin options magpie-plugin-xingchi-freegg '{"userAgent":"opencode","his
 
 `bufferChatflowsStream` 已移除，旧配置中保留该字段也会被忽略。
 
-`userAgent` 可选 `opencode`、`claude`、`cline`、`cursor`、`omp`、`pi`、`kilo`、`roo` 或完整字符串。顶层 `baseUrl`、`panelBaseUrl` 仍只覆盖 Xingchi，不会改道其他站点。
+对话请求的 User-Agent 一律交给 ua-switcher 插件注入，本插件不再改写、也不再做 403 回退重试。`userAgent` 只影响本插件直发的面板请求、模型目录、工具探测与签到，可选 `opencode`、`claude`、`cline`、`cursor`、`omp`、`pi`、`kilo`、`roo` 或完整字符串，默认 `opencode`。顶层 `baseUrl`、`panelBaseUrl` 仍只覆盖 Xingchi，不会改道其他站点。
 
 FreeGG 地址可单独设置为 `sites.freegg` 的 `panelBaseUrl`、`apiBaseUrl`、`baseUrl`；地址须为 HTTPS，本机测试可用 loopback HTTP。
 

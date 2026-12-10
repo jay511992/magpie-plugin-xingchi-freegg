@@ -4,15 +4,11 @@
 // 三个网关特性必须在这里处理：
 //
 // 1) UA 白名单：网关按 User-Agent 的第一段（"/" 之前）判定客户端，只放行
-//    真实的编程客户端。实测规则：
-//      - 只看第一段，版本号不参与校验（opencode/任意版本都放行，zzz/ 拒绝）；
-//      - 大小写不敏感（OPENCODE/1.0 与 opencode/1.0 都放行）；
-//      - 必须是 "<token>/..." 的形式，单独的 opencode 被拒。
-//    网关自报的支持列表（Codex、Kilo、Roo、Copilot、Grok 等）与实际放行集
-//    不一致——codex_cli_rs、kilo、roo、copilot、grok-cli 实测都被 403 拒绝。
-//    Bun 默认发 "Bun/x.y.z"，不在名单里，会被 client_not_allowed 拒绝。
-//    所以每次请求都要显式带一个放行的客户端 token；上游 agent 自带的 UA
-//    若已在名单里就保留，否则换成 UA_PRESETS 里的默认项。
+//    真实的编程客户端；Bun 默认发 "Bun/x.y.z"，会被 client_not_allowed 拒绝。
+//    chat 请求的 UA 统一交给 ua-switcher 插件注入，本插件不再改写、也不再做
+//    403 回退重试。模型目录、工具探测与面板登录/余额/签到不走 chat.headers
+//    钩子，这些直发请求仍由本插件带一个放行的客户端 token（可用
+//    options.userAgent 指定预设或完整 UA，默认 opencode）。
 //
 // 2) 协议：网关不支持 Responses 的 store / previous_response_id 链式
 //    （previous_response_id is not available for this user），并且会把
@@ -40,27 +36,6 @@ import { createFreeggPlugin } from "./freegg.mjs"
 const BASE_URL = SITES.xingchi.baseUrl
 const OPENMINDS_ORIGIN = new URL(SITES.openminds.panelSite).origin
 const YONGHE_ORIGIN = new URL(SITES.yonghe.panelSite).origin
-
-// 网关放行的客户端 token（UA 的 "<token>/" 位置，实测）。
-const ALLOWED_UA_TOKENS = new Set([
-  "claude-cli",
-  "claude-code",
-  "opencode",
-  "omp",
-  "pi",
-  "cline",
-  "cursor",
-  "trae",
-  "qoder",
-  "minis",
-  "zcode",
-  "hermes",
-  "hermes-agent",
-  "workbuddy",
-  "deepseek-harness",
-  "kilo-code",
-  "roo-code",
-])
 
 // 真实客户端的 User-Agent 预设：客户端名与版本格式都取自客户端本身
 // （版本号取各自 npm 上的当前版本）。
@@ -772,10 +747,8 @@ function resolveUserAgent(option) {
   return uaToken(option) ? String(option) : null
 }
 
-function pickUserAgent(current, override) {
+function pickUserAgent(override) {
   if (override && uaToken(override)) return override
-  const token = uaToken(current)
-  if (token && ALLOWED_UA_TOKENS.has(token)) return current
   return DEFAULT_UA
 }
 
@@ -1125,7 +1098,7 @@ async function browserAuthorize({ panelBase, userAgent, loginSite, name }) {
         if (!found?.accessToken) {
           return { type: "failed", error: "登录超时了，请重新发起登录" }
         }
-        const ua = pickUserAgent(null, userAgent)
+        const ua = pickUserAgent(userAgent)
         const key = await resolvePanelApiKey(panelBase, found.accessToken, ua)
         if (!key) {
           return {
@@ -1410,9 +1383,6 @@ function emailOf(auth) {
 
 export const _internal = {
   normalizeResponsesBody,
-  pickUserAgent,
-  resolveUserAgent,
-  uaToken,
   probeToolSupport,
   mapWithLimit,
   classifyCheckin,
@@ -1432,9 +1402,6 @@ export const _internal = {
   stripModelMark,
   listGroups,
   ensureGroupKeys,
-  ALLOWED_UA_TOKENS,
-  UA_PRESETS,
-  DEFAULT_UA,
 }
 
 const userTurnWindows = new Map()
@@ -1543,7 +1510,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
       return { outcome: "ineligible", message: "该 OpenMinds 账号没有网页会话令牌，无法每日领取" }
     }
 
-    const ua = pickUserAgent(null, userAgent)
+    const ua = pickUserAgent(userAgent)
     let renewed = false
     const readIdentity = token => panelRequest(panelBase, "/auth/me", { token, ua, signal })
     const matchesIdentity = data => panelIdentityMatches(auth, data)
@@ -1699,7 +1666,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
             const accessToken = parsed.accessToken
             const refreshToken = parsed.refreshToken || String(inputs?.refreshToken ?? "").trim()
             const explicitKey = String(inputs?.apiKey ?? "").trim()
-            const ua = pickUserAgent(null, userAgent)
+            const ua = pickUserAgent(userAgent)
 
             if (!accessToken) {
               return { type: "failed", error: "缺少 access_token" }
@@ -1785,7 +1752,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
         const auth = await getAuth()
         const key = apiKeyOf(auth)
         if (!key) return { error: "没有登录", windows: [] }
-        const ua = pickUserAgent(null, userAgent)
+        const ua = pickUserAgent(userAgent)
         try {
           // 面板统计、面板余额/签到、网关余额同时读。网关慢或超时也不能
           // 把整个 usage 拖过 magpie 的 20 秒上限：面板有数据就照常显示。
@@ -1908,7 +1875,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
         const auth = await getAuth()
         if (!apiKeyOf(auth)) return { outcome: "failed", message: "账号未登录" }
 
-        const ua = pickUserAgent(null, userAgent)
+        const ua = pickUserAgent(userAgent)
         const mode = checkinMode(site)
         if (mode === "claim") {
           const identity = String(emailOf(auth) ?? panelTokenOf(auth) ?? "openminds").trim().toLowerCase()
@@ -2188,7 +2155,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
       async refresh(auth) {
         const refreshToken = refreshTokenOf(auth)
         if (!refreshToken) return {}
-        const ua = pickUserAgent(null, userAgent)
+        const ua = pickUserAgent(userAgent)
         const renewed = site.id === "openminds"
           ? await renewOpenmindsSession(input, auth, panelBase, ua, providerId, { persist: false })
           : await refreshPanelSession(panelBase, refreshToken, ua)
@@ -2302,7 +2269,6 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
               body = encode(serialized)
               replayable = true
             }
-            if (!claudeRequest) headers.set("user-agent", pickUserAgent(headers.get("user-agent"), userAgent))
             // fetch 不会像 Authorization 一样自动从跨域重定向移除 x-api-key。
             const redirect = headers.has("x-api-key") ? "manual" : init?.redirect
 
@@ -2324,7 +2290,6 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
               } catch {}
             }
 
-            let uaRetried = false
             let turnRetried = false
             let maxRetried = false
             for (;;) {
@@ -2341,18 +2306,14 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
                 await turnLimits.remember(modelScope, proposed, "model")
               }
               const fetched = await fetch(input, { ...init, headers, body, redirect })
-              const canFallbackUa = !claudeRequest &&
-                fetched.status === 403 &&
-                replayable && !uaRetried && headers.get("user-agent") !== DEFAULT_UA
               const peekForMax = maxRequested && !maxRetried
-              const inspected = scope || canFallbackUa || peekForMax ? await inspectStreamTurnLimit(fetched,
+              const inspected = scope || peekForMax ? await inspectStreamTurnLimit(fetched,
                 (_limit, feedback) => rememberFeedback(feedback), {
-                  peek: (historyPacking && !turnRetried && canPack) || canFallbackUa || peekForMax,
+                  peek: (historyPacking && !turnRetried && canPack) || peekForMax,
                 })
                 : { response: fetched }
               const res = inspected.response
               let feedback = inspected.feedback
-              let clientNotAllowed = inspected.errorCode === "client_not_allowed"
               let errorText = String(inspected.errorText ?? "")
               let outputStarted = false
               if (feedback === undefined &&
@@ -2367,19 +2328,12 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
                   return stopped
                 }
                 if (replayable) {
-                  // 两种网关拒绝各重试一次；不重试配额、网络或普通上游失败。
-                  clientNotAllowed ||= peek.includes("client_not_allowed")
+                  // 轮次反馈交给重装学习；UA 与 403 拒绝交给 ua-switcher，这里不再回退重试。
                   if (!res.ok || error?.status !== "completed") feedback = parseTurnFeedback(error)
                   errorText ||= String(error?.error?.message ?? error?.message ?? peek ?? "").slice(0, 500)
                   const output = error?.response?.output ?? error?.output
                   outputStarted = Array.isArray(output) && output.length > 0
                 }
-              }
-              if (canFallbackUa && clientNotAllowed && !outputStarted) {
-                uaRetried = true
-                headers.set("user-agent", DEFAULT_UA)
-                if (res.body) await res.body.cancel().catch(() => {})
-                continue
               }
               // 上游明确说不支持 max：同一次请求降级 xhigh 再试一次。
               if (maxRequested && !maxRetried && !claudeRequest && !outputStarted && rejectsMaxEffort(errorText)) {
@@ -2425,7 +2379,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
       async models(provider, { auth } = {}) {
         const key = apiKeyOf(auth)
         if (!key) return provider.models
-        const ua = pickUserAgent(null, userAgent)
+        const ua = pickUserAgent(userAgent)
         const token = String(panelTokenOf(auth) ?? "").trim()
 
         // 有面板会话：只用现有 key 列分组模型，刷新不向面板写入 key。
