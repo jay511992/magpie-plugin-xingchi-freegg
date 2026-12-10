@@ -136,6 +136,12 @@ export async function createFreeggPlugin(input = {}, options = {}, { fetchImpl: 
     } catch {
       throw new SiteError(signal?.aborted ? 'cancelled' : 'error', 'FreeGG 会话刷新请求失败');
     }
+    if (response.status === 429) {
+      // 限流不是会话过期:保持已登录状态,把等待时间如实交给调用方。
+      const retryAfter = Number(response.headers.get('retry-after'));
+      const wait = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : 60;
+      throw new SiteError('error', `FreeGG 站点限流,请约 ${wait} 秒后重试`);
+    }
     if (response.status === 401 || response.status === 403 || response.status === 409) {
       const expired = new SiteError('needs_login', 'FreeGG 登录会话已过期，请重新用 GitHub 登录');
       expired.signIn = 'expired';
