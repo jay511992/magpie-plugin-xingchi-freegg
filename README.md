@@ -104,7 +104,7 @@ magpie plugin options magpie-plugin-xingchi-freegg '{"userAgent":"opencode","his
 
 `bufferChatflowsStream` 已移除，旧配置中保留该字段也会被忽略。
 
-对话请求的 User-Agent 一律交给 ua-switcher 插件注入，本插件不再改写、也不再做 403 回退重试。`userAgent` 只影响本插件直发的面板请求、模型目录、工具探测与签到，可选 `opencode`、`claude`、`cline`、`cursor`、`omp`、`pi`、`kilo`、`roo` 或完整字符串，默认 `opencode`。顶层 `baseUrl`、`panelBaseUrl` 仍只覆盖 Xingchi，不会改道其他站点。
+对话请求的 User-Agent 一律交给 ua-switcher 插件注入，本插件不再改写、也不再做 403 回退重试。本插件直发的面板请求、模型目录、工具探测与签到统一带 Codex CLI 同款 UA（OS/架构段按本机动态拼装，与 ua-switcher 的 codex 档一致）；`userAgent` 可覆盖为任意完整 UA 字符串。顶层 `baseUrl`、`panelBaseUrl` 仍只覆盖 Xingchi，不会改道其他站点。
 
 FreeGG 地址可单独设置为 `sites.freegg` 的 `panelBaseUrl`、`apiBaseUrl`、`baseUrl`；地址须为 HTTPS，本机测试可用 loopback HTTP。
 

@@ -1,5 +1,7 @@
 import { readFileSync } from 'node:fs';
 
+import { CODEX_USER_AGENT } from './ua.mjs';
+
 const ORIGIN = 'https://freegg.app';
 const icon = `data:image/png;base64,${readFileSync(new URL('./icons/128.png', import.meta.url)).toString('base64')}`;
 
@@ -59,6 +61,7 @@ function modelEntry(model, baseUrl) {
 export async function createFreeggPlugin(input = {}, options = {}, { fetchImpl: fetchOverride, browserLogin } = {}) {
   const site = siteUrls(options);
   const fetchImpl = fetchOverride ?? fetch;
+  const blindUserAgent = String(options?.userAgent ?? '').trim() || CODEX_USER_AGENT;
   const queues = new Map();
 
   function serial(key, work) {
@@ -80,6 +83,7 @@ export async function createFreeggPlugin(input = {}, options = {}, { fetchImpl: 
         method,
         headers: {
           accept: 'application/json',
+          'user-agent': blindUserAgent,
           ...(anonymous ? {} : { authorization: `Bearer ${token}` })
         },
         signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(25000)]) : AbortSignal.timeout(25000),
@@ -127,6 +131,7 @@ export async function createFreeggPlugin(input = {}, options = {}, { fetchImpl: 
         method: 'POST',
         headers: {
           accept: 'application/json',
+          'user-agent': blindUserAgent,
           origin: site.apiOrigin,
           cookie: `new_api_refresh=${refreshToken}`
         },
@@ -224,7 +229,7 @@ export async function createFreeggPlugin(input = {}, options = {}, { fetchImpl: 
     let response;
     try {
       response = await fetchImpl(`${site.baseUrl}/models`, {
-        headers: { accept: 'application/json', authorization: `Bearer ${key}` },
+        headers: { accept: 'application/json', authorization: `Bearer ${key}`, 'user-agent': blindUserAgent },
         signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(25000)]) : AbortSignal.timeout(25000),
         redirect: 'error'
       });

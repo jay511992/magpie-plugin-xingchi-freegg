@@ -7,8 +7,8 @@
 //    真实的编程客户端；Bun 默认发 "Bun/x.y.z"，会被 client_not_allowed 拒绝。
 //    chat 请求的 UA 统一交给 ua-switcher 插件注入，本插件不再改写、也不再做
 //    403 回退重试。模型目录、工具探测与面板登录/余额/签到不走 chat.headers
-//    钩子，这些直发请求仍由本插件带一个放行的客户端 token（可用
-//    options.userAgent 指定预设或完整 UA，默认 opencode）。
+//    钩子，这些直发请求统一由本插件带上 Codex CLI 同款 UA（ua.mjs）；面板
+//    类请求可用 options.userAgent 覆盖为其他预设名或完整 UA。
 //
 // 2) 协议：网关不支持 Responses 的 store / previous_response_id 链式
 //    （previous_response_id is not available for this user），并且会把
@@ -32,27 +32,11 @@ import { createTurnLimitCache, isTurnLimit, parseTurnFeedback, turnLimitScope } 
 import { inspectStreamTurnLimit } from "./stream-limits.mjs"
 import { SITES, resolveSite, siteAccount } from "./sites.mjs"
 import { createFreeggPlugin } from "./freegg.mjs"
+import { resolveBlindUserAgent } from "./ua.mjs"
 
 const BASE_URL = SITES.xingchi.baseUrl
 const OPENMINDS_ORIGIN = new URL(SITES.openminds.panelSite).origin
 const YONGHE_ORIGIN = new URL(SITES.yonghe.panelSite).origin
-
-// 真实客户端的 User-Agent 预设：客户端名与版本格式都取自客户端本身
-// （版本号取各自 npm 上的当前版本）。
-// 供 options.userAgent 选择，也用作默认 UA。
-const UA_PRESETS = {
-  opencode: "opencode/1.19.6",
-  claude: "claude-cli/2.1.327 (external, cli)",
-  cline: "Cline/3.0.74",
-  cursor: "Cursor/1.0.3",
-  omp: "omp/18.22.2",
-  pi: "pi/1.5.2 (darwin; node; arm64)",
-  kilo: "kilo-code/7.8.27",
-  roo: "Roo-Code/3.0.0",
-}
-
-const DEFAULT_UA_KEY = "opencode"
-const DEFAULT_UA = UA_PRESETS[DEFAULT_UA_KEY]
 
 // 文本模型的静态兜底清单（网关另有 gpt-image-* 图片模型，其生图接口对本账号未开通，故不暴露）。
 // context/output 取上游模型目录（https://models.dev/api.json，2026-11-20）中的总上下文/输出值。
@@ -731,27 +715,6 @@ function classifyCheckin(status, amount) {
   }
 }
 
-function uaToken(ua) {
-  if (!ua) return null
-  const slash = ua.indexOf("/")
-  if (slash <= 0) return null
-  return ua.slice(0, slash).trim().toLowerCase()
-}
-
-// options.userAgent 可以是预设名（opencode / claude / cline / cursor / omp /
-// pi / kilo / roo），也可以是完整的 UA 字符串（"claude-cli/2.1.327 (external, cli)"）。
-function resolveUserAgent(option) {
-  if (!option) return null
-  const preset = UA_PRESETS[String(option).trim().toLowerCase()]
-  if (preset) return preset
-  return uaToken(option) ? String(option) : null
-}
-
-function pickUserAgent(override) {
-  if (override && uaToken(override)) return override
-  return DEFAULT_UA
-}
-
 function itemText(item) {
   const content = item?.content
   if (typeof content === "string") return content
@@ -1098,7 +1061,7 @@ async function browserAuthorize({ panelBase, userAgent, loginSite, name }) {
         if (!found?.accessToken) {
           return { type: "failed", error: "登录超时了，请重新发起登录" }
         }
-        const ua = pickUserAgent(userAgent)
+        const ua = resolveBlindUserAgent(userAgent)
         const key = await resolvePanelApiKey(panelBase, found.accessToken, ua)
         if (!key) {
           return {
@@ -1490,7 +1453,8 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
   const panelBase = String(options?.panelBaseUrl ?? panelBaseFrom(baseUrl)).replace(/\/+$/, "")
   const loginSite = options?.panelBaseUrl ? panelBase : site.panelSite
   // Responses 可选预设 UA；Claude 请求沿用真实客户端发送的 UA。
-  const userAgent = resolveUserAgent(options?.userAgent)
+  // 面板类请求的 UA 覆盖：预设 codex 或任意完整 UA 字符串；默认 Codex CLI。
+  const userAgent = resolveBlindUserAgent(options?.userAgent)
   // Apifuli 只适配签到与常规供应商能力，不做轮次学习与历史封装。
   const conversationLimits = site.conversationLimits !== false
   const historyPacking = conversationLimits && options?.historyPacking !== false
@@ -1510,7 +1474,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
       return { outcome: "ineligible", message: "该 OpenMinds 账号没有网页会话令牌，无法每日领取" }
     }
 
-    const ua = pickUserAgent(userAgent)
+    const ua = resolveBlindUserAgent(userAgent)
     let renewed = false
     const readIdentity = token => panelRequest(panelBase, "/auth/me", { token, ua, signal })
     const matchesIdentity = data => panelIdentityMatches(auth, data)
@@ -1666,7 +1630,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
             const accessToken = parsed.accessToken
             const refreshToken = parsed.refreshToken || String(inputs?.refreshToken ?? "").trim()
             const explicitKey = String(inputs?.apiKey ?? "").trim()
-            const ua = pickUserAgent(userAgent)
+            const ua = resolveBlindUserAgent(userAgent)
 
             if (!accessToken) {
               return { type: "failed", error: "缺少 access_token" }
@@ -1752,7 +1716,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
         const auth = await getAuth()
         const key = apiKeyOf(auth)
         if (!key) return { error: "没有登录", windows: [] }
-        const ua = pickUserAgent(userAgent)
+        const ua = resolveBlindUserAgent(userAgent)
         try {
           // 面板统计、面板余额/签到、网关余额同时读。网关慢或超时也不能
           // 把整个 usage 拖过 magpie 的 20 秒上限：面板有数据就照常显示。
@@ -1875,7 +1839,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
         const auth = await getAuth()
         if (!apiKeyOf(auth)) return { outcome: "failed", message: "账号未登录" }
 
-        const ua = pickUserAgent(userAgent)
+        const ua = resolveBlindUserAgent(userAgent)
         const mode = checkinMode(site)
         if (mode === "claim") {
           const identity = String(emailOf(auth) ?? panelTokenOf(auth) ?? "openminds").trim().toLowerCase()
@@ -2155,7 +2119,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
       async refresh(auth) {
         const refreshToken = refreshTokenOf(auth)
         if (!refreshToken) return {}
-        const ua = pickUserAgent(userAgent)
+        const ua = resolveBlindUserAgent(userAgent)
         const renewed = site.id === "openminds"
           ? await renewOpenmindsSession(input, auth, panelBase, ua, providerId, { persist: false })
           : await refreshPanelSession(panelBase, refreshToken, ua)
@@ -2379,7 +2343,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
       async models(provider, { auth } = {}) {
         const key = apiKeyOf(auth)
         if (!key) return provider.models
-        const ua = pickUserAgent(userAgent)
+        const ua = resolveBlindUserAgent(userAgent)
         const token = String(panelTokenOf(auth) ?? "").trim()
 
         // 有面板会话：只用现有 key 列分组模型，刷新不向面板写入 key。

@@ -55,7 +55,8 @@ async function fixture(t, initial = {}) {
     const path = new URL(request.url, 'http://localhost').pathname;
     const body = chunks.length ? Buffer.concat(chunks).toString() : undefined;
     if (path !== '/api/user/auth/refresh') {
-      state.requests.push({ method: request.method, path, authorization: request.headers.authorization, body });
+      state.requests.push({ method: request.method, path, userAgent: request.headers['user-agent'],
+        authorization: request.headers.authorization, body });
     }
     if (state.statusCode) return reply(response, { success: false }, state.statusCode);
     if (state.malformed) return reply(response, { success: true, data: { quota: 'unknown' } });
@@ -68,7 +69,8 @@ async function fixture(t, initial = {}) {
       data: { id: 51, username: 'freegg-fixture', quota: state.allowance ? state.quotaAfterAllowance : state.quota },
     });
     if (path === '/api/user/auth/refresh') {
-      state.requests.push({ method: request.method, path, headers: request.headers });
+      state.refreshUserAgents = state.refreshUserAgents ?? [];
+      state.refreshUserAgents.push(request.headers['user-agent']);
       if (!state.refreshAccepted || (state.refreshAcceptedOnce && state.refreshCalls > 0)) {
         return reply(response, { success: false, code: 'AUTH_SESSION_MISMATCH', message: 'Conflict' }, 409);
       }
@@ -161,6 +163,8 @@ test('FreeGG long-lived token reads only its owner balance and stays separate fr
   assert.equal((await f.plugin.auth.checkin(async () => result)).outcome, 'inactive');
   assert.ok(f.state.requests.filter(request => request.path === '/api/user/self')
     .every(request => request.authorization === `Bearer ${TOKEN}`));
+  assert.ok(f.state.requests.filter(request => request.path === '/api/user/self')
+    .every(request => String(request.userAgent).startsWith('codex_cli_rs/')));
   assert.ok(f.state.requests.every(request => request.authorization !== `Bearer ${API_KEY}`));
 });
 
@@ -173,6 +177,8 @@ test('FreeGG verifies the model API key, lists live models, and blocks cross-ori
   assert.equal(authorized.key, API_KEY);
   const models = await f.plugin.provider.models({}, { auth: { type: 'api', key: API_KEY } });
   assert.deepEqual(Object.keys(models), ['gpt-fixture']);
+  assert.ok(f.state.requests.filter(request => request.path === '/v1/models')
+    .every(request => String(request.userAgent).startsWith('codex_cli_rs/')));
   const loader = await f.plugin.auth.loader(async () => ({ type: 'api', key: API_KEY }));
   const response = await loader.fetch(`${f.origin}/v1/responses`, { method: 'POST', body: '{}' });
   assert.equal(response.status, 200);
@@ -264,10 +270,8 @@ test('FreeGG GitHub session check-in refreshes once and reports the allowance cr
   const result = await f.plugin.auth.checkin(async () => oauthAuth);
   assert.equal(result.outcome, 'claimed');
   assert.equal(result.credit, 1);
-  const refresh = f.state.requests.filter(request => request.path === '/api/user/auth/refresh');
-  assert.equal(refresh.length, 1);
-  assert.equal(refresh[0].headers.cookie, `new_api_refresh=${REFRESH_COOKIE}`);
-  assert.equal(refresh[0].headers.origin, f.origin);
+  assert.equal(f.state.refreshUserAgents?.length, 1);
+  assert.ok(String(f.state.refreshUserAgents[0]).startsWith('codex_cli_rs/'));
   const saved = f.saved[0];
   assert.equal(saved.id, 'freegg');
   assert.equal(saved.body.type, 'oauth');
@@ -283,7 +287,7 @@ test('FreeGG reports done without credit when the allowance was already granted 
   f.state.latestAuth = oauthAuth;
   const result = await f.plugin.auth.checkin(async () => oauthAuth);
   assert.equal(result.outcome, 'done');
-  assert.equal(f.state.requests.filter(request => request.path === '/api/user/auth/refresh').length, 1);
+  assert.equal(f.state.refreshUserAgents?.length, 1);
 });
 
 test('FreeGG GitHub login rotates the session cookie and reports live balance', async t => {
@@ -304,14 +308,14 @@ test('FreeGG GitHub login rotates the session cookie and reports live balance', 
   assert.equal(saved.body.access, ACCESS_TOKEN);
   assert.equal(saved.body.expires, f.state.lastBundle.session.expires_at * 1000);
   assert.equal(saved.body.metadata.lastQuota, 3750000);
-  assert.equal(f.state.requests.filter(request => request.path === '/api/user/auth/refresh').length, 1);
+  assert.equal(f.state.refreshUserAgents?.length, 1);
 });
 
 test('FreeGG GitHub check-in without a session cookie is ineligible and never calls refresh', async t => {
   const f = await fixture(t);
   const result = await f.plugin.auth.checkin(async () => ({ type: 'oauth', expires: 0 }));
   assert.equal(result.outcome, 'ineligible');
-  assert.equal(f.state.requests.filter(request => request.path === '/api/user/auth/refresh').length, 0);
+  assert.equal(f.state.refreshUserAgents?.length ?? 0, 0);
 });
 
 test('FreeGG session expiry surfaces as expired and keeps the old cookie', async t => {

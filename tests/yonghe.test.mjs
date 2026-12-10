@@ -18,7 +18,7 @@ async function fixture(t, initial = {}, options = {}) {
     const path = new URL(request.url, 'http://localhost').pathname;
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
-    state.requests.push({ method: request.method, path, headers: request.headers,
+    state.requests.push({ method: request.method, path, headers: request.headers, userAgent: request.headers['user-agent'],
       body: chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : undefined });
     const json = (data, status = 200) => {
       response.writeHead(status, { 'content-type': 'application/json' });
@@ -89,6 +89,7 @@ test('Yonghe web-token login keeps its own origin, identity and panel UI header'
   assert.ok(f.state.requests.some(request => request.path === '/api/v1/user/profile'));
   assert.ok(f.state.requests.every(request => request.headers.authorization === `Bearer ${TOKEN}`));
   assert.ok(f.state.requests.every(request => request.headers['x-user-ui-request'] === '1'));
+  assert.ok(f.state.requests.every(request => String(request.userAgent).startsWith('codex_cli_rs/')));
   assert.equal(f.state.requests.filter(request => request.method === 'POST').length, 0);
 });
 
