@@ -435,7 +435,9 @@ export async function createFreeggPlugin(input = {}, options = {}, { fetchImpl: 
       },
       async loader(getAuth) {
         const initial = await getAuth();
-        if (!initial?.key) return {};
+        // GitHub 账号:Key 存在 metadata.modelKey(discovery 保存);模型 Key 账号:存在 key。
+        const initialKey = initial?.key ?? initial?.metadata?.modelKey;
+        if (!initialKey) return {};
         return {
           baseURL: site.baseUrl, apiKey: initial.key,
           async fetch(target, init = {}) {
@@ -449,7 +451,7 @@ export async function createFreeggPlugin(input = {}, options = {}, { fetchImpl: 
             const request = new Request(target instanceof Request ? target : url, init);
             const headers = new Headers(request.headers);
             for (const name of ['authorization', 'x-api-key', 'x-goog-api-key']) headers.delete(name);
-            const key = (await getAuth())?.key;
+            const key = (await getAuth())?.key ?? (await getAuth())?.metadata?.modelKey;
             if (!key) throw new Error('此账号没有模型 API Key，请重新添加 FreeGG 模型账号');
             headers.set('authorization', `Bearer ${key}`);
             return fetchImpl(new Request(request, { headers, redirect: 'manual' }));

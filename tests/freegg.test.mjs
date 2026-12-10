@@ -181,6 +181,20 @@ test('FreeGG verifies the model API key, lists live models, and blocks cross-ori
   assert.ok(f.state.requests.every(request => request.authorization !== `Bearer ${API_KEY}` || request.path.startsWith('/v1/')));
 });
 
+test('FreeGG oauth loader attaches the discovered model key to model requests', async t => {
+  const f = await fixture(t);
+  assert.ok(f.plugin, 'FreeGG provider export is required');
+  const oauthAuth = {
+    type: 'oauth', refresh: REFRESH_COOKIE, expires: Date.now() + 3600_000,
+    accountId: '51', metadata: { externalId: '51', modelKey: API_KEY },
+  };
+  const loader = await f.plugin.auth.loader(async () => oauthAuth);
+  const response = await loader.fetch(`${f.origin}/v1/responses`, { method: 'POST', body: '{}' });
+  assert.equal(response.status, 200);
+  assert.equal(f.state.requests.at(-1).authorization, `Bearer ${API_KEY}`);
+  await assert.rejects(loader.fetch('https://example.invalid/v1/responses'), /同源/);
+});
+
 test('invalid FreeGG tokens are rejected before any request', async t => {
   const f = await fixture(t);
   assert.ok(f.plugin, 'FreeGG provider export is required');
