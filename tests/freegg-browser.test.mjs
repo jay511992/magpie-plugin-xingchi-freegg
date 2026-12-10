@@ -17,6 +17,7 @@ class FakeWebSocket {
   send(text) {
     const message = JSON.parse(text);
     FakeWebSocket.sent.push(message);
+    ;(this.sent ??= []).push(message);
     const reply = FakeWebSocket.replies[message.method]?.(message);
     if (reply) {
       setTimeout(() => this.onmessage?.({ data: JSON.stringify({ id: message.id, ...reply }) }), 0);
@@ -29,7 +30,7 @@ const fakeTarget = () => Promise.resolve({
   webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/fake',
 });
 
-test('captureFreeggSession polls the page bundle and reads the rotated cookie', async t => {
+test('captureFreeggSession confirms via hint cookie and saves the rotated cookie', async t => {
   const bundle = {
     success: true,
     data: {
@@ -39,7 +40,13 @@ test('captureFreeggSession polls the page bundle and reads the rotated cookie', 
     },
   };
   FakeWebSocket.replies = {
-    'Runtime.evaluate': () => ({ result: { result: { value: bundle } } }),
+    'Network.enable': () => ({ result: {} }),
+    'Runtime.evaluate': message => {
+      const expr = String(message.params?.expression ?? '');
+      if (expr.includes('new_api_has_session')) return { result: { result: { value: true } } };
+      if (expr.includes('/api/user/auth/refresh')) return { result: { result: { value: bundle } } };
+      return { result: { result: { value: null } } };
+    },
     'Network.getCookies': () => ({ result: { cookies: [{ name: 'new_api_refresh', value: 'rotated-cookie' }] } }),
   };
   const original = globalThis.WebSocket;
@@ -47,18 +54,91 @@ test('captureFreeggSession polls the page bundle and reads the rotated cookie', 
   t.after(() => { globalThis.WebSocket = original; });
   const found = await captureFreeggSession(
     { port: 9222, origin: 'https://freegg.app' },
-    { WebSocketImpl: FakeWebSocket, cdpTargetImpl: fakeTarget },
+    { pollMs: 1, confirmRetryMs: 1, WebSocketImpl: FakeWebSocket, cdpTargetImpl: fakeTarget },
   );
   assert.equal(found.access, 'access-token');
   assert.equal(found.refresh, 'rotated-cookie');
   assert.equal(found.user.id, 51);
-  assert.ok(FakeWebSocket.sent.some(message => message.method === 'Runtime.evaluate'));
-  assert.ok(FakeWebSocket.sent.some(message => message.method === 'Network.getCookies'));
 });
 
-test('captureFreeggSession times out clearly when no session cookie appears', async t => {
+test('captureFreeggSession prefers the confirm response set-cookie event', async t => {
+  const bundle = {
+    success: true,
+    data: {
+      access_token: 'access-token',
+      session: { expires_at: Math.floor(Date.now() / 1000) + 3600 },
+      user: { id: 53, username: 'freegg-events' },
+    },
+  };
   FakeWebSocket.replies = {
+    'Network.enable': () => ({ result: {} }),
+    'Runtime.evaluate': message => {
+      const expr = String(message.params?.expression ?? '');
+      if (expr.includes('new_api_has_session')) return { result: { result: { value: true } } };
+      if (expr.includes('/api/user/auth/refresh')) return { result: { result: { value: bundle } } };
+      return { result: { result: { value: null } } };
+    },
     'Network.getCookies': () => ({ result: { cookies: [] } }),
+  };
+  const original = globalThis.WebSocket;
+  globalThis.WebSocket = FakeWebSocket;
+  t.after(() => { globalThis.WebSocket = original; });
+  FakeWebSocket.instances.length = 0;
+  const pending = captureFreeggSession(
+    { port: 9222, origin: 'https://freegg.app' },
+    { pollMs: 1, confirmRetryMs: 1, WebSocketImpl: FakeWebSocket, cdpTargetImpl: fakeTarget },
+  );
+  await new Promise(r => setTimeout(r, 30));
+  const ws = FakeWebSocket.instances.find(instance => (instance.sent ?? []).some(m => m.method === 'Network.enable'));
+  ws.onmessage?.({ data: JSON.stringify({ method: 'Network.responseReceivedExtraInfo', params: { headers: { 'set-cookie': 'new_api_refresh=event-rotated; Path=/api/user/auth; HttpOnly' } } }) });
+  const found = await pending;
+  assert.equal(found.refresh, 'event-rotated');
+});
+
+test('captureFreeggSession retries the confirmation after a failure', async t => {
+  const bundle = {
+    success: true,
+    data: {
+      access_token: 'access-token',
+      session: { expires_at: Math.floor(Date.now() / 1000) + 3600 },
+      user: { id: 54, username: 'freegg-retry' },
+    },
+  };
+  let evalCalls = 0;
+  FakeWebSocket.replies = {
+    'Network.enable': () => ({ result: {} }),
+    'Runtime.evaluate': message => {
+      const expr = String(message.params?.expression ?? '');
+      if (expr.includes('new_api_has_session')) return { result: { result: { value: true } } };
+      if (expr.includes('/api/user/auth/refresh')) {
+        evalCalls++;
+        if (evalCalls === 1) return { result: { result: { value: { success: false, message: 'Too Many Requests' } } } };
+        return { result: { result: { value: bundle } } };
+      }
+      return { result: { result: { value: null } } };
+    },
+    'Network.getCookies': () => ({ result: { cookies: [{ name: 'new_api_refresh', value: 'rotated-cookie' }] } }),
+  };
+  const original = globalThis.WebSocket;
+  globalThis.WebSocket = FakeWebSocket;
+  t.after(() => { globalThis.WebSocket = original; });
+  const found = await captureFreeggSession(
+    { port: 9222, origin: 'https://freegg.app' },
+    { pollMs: 1, confirmRetryMs: 5, timeoutMs: 3000, WebSocketImpl: FakeWebSocket, cdpTargetImpl: fakeTarget },
+  );
+  assert.equal(found.refresh, 'rotated-cookie');
+  assert.equal(found.user.id, 54);
+  assert.equal(evalCalls, 2);
+});
+
+test('captureFreeggSession times out clearly when the user never signs in', async t => {
+  FakeWebSocket.replies = {
+    'Network.enable': () => ({ result: {} }),
+    'Runtime.evaluate': message => {
+      const expr = String(message.params?.expression ?? '');
+      if (expr.includes('new_api_has_session')) return { result: { result: { value: false } } };
+      return { result: { result: { value: null } } };
+    },
   };
   const original = globalThis.WebSocket;
   globalThis.WebSocket = FakeWebSocket;
@@ -66,45 +146,10 @@ test('captureFreeggSession times out clearly when no session cookie appears', as
   await assert.rejects(
     captureFreeggSession(
       { port: 9222, origin: 'https://freegg.app' },
-      { timeoutMs: 120, pollMs: 20, WebSocketImpl: FakeWebSocket, cdpTargetImpl: fakeTarget },
+      { timeoutMs: 120, pollMs: 10, confirmRetryMs: 10, WebSocketImpl: FakeWebSocket, cdpTargetImpl: fakeTarget },
     ),
     /登录超时/,
   );
-});
-
-test('captureFreeggSession retries the refresh after a failed confirmation', async t => {
-  const bundle = {
-    success: true,
-    data: {
-      access_token: 'access-token',
-      session: { expires_at: Math.floor(Date.now() / 1000) + 3600 },
-      user: { id: 52, username: 'freegg-retry' },
-    },
-  };
-  let cookieCalls = 0;
-  let evalCalls = 0;
-  FakeWebSocket.replies = {
-    'Network.getCookies': () => {
-      cookieCalls++;
-      const value = cookieCalls <= 2 ? 'stale-cookie' : 'rotated-cookie';
-      return { result: { cookies: [{ name: 'new_api_refresh', value }] } };
-    },
-    'Runtime.evaluate': () => {
-      evalCalls++;
-      if (evalCalls === 1) return { result: { result: { value: { success: false, message: 'Too Many Requests' } } } };
-      return { result: { result: { value: bundle } } };
-    },
-  };
-  const original = globalThis.WebSocket;
-  globalThis.WebSocket = FakeWebSocket;
-  t.after(() => { globalThis.WebSocket = original; });
-  const found = await captureFreeggSession(
-    { port: 9222, origin: 'https://freegg.app' },
-    { pollMs: 10, refreshRetryMs: 10, WebSocketImpl: FakeWebSocket, cdpTargetImpl: fakeTarget },
-  );
-  assert.equal(found.refresh, 'rotated-cookie');
-  assert.equal(found.user.id, 52);
-  assert.equal(evalCalls, 2);
 });
 
 test('startFreeggGithubOAuth drives state request and Page.navigate over CDP', async t => {
