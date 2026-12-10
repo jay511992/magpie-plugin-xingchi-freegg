@@ -211,7 +211,7 @@ test('Magpie loads all nine providers and persists FreeGG and OpenMinds through 
   const wallet = await host.rpc('usage', { provider: 'freegg', account: freeggAccount.account });
   assert.equal(wallet.error, '');
   assert.equal(wallet.balance, '15.00 USD');
-  assert.equal((await host.rpc('checkin', { provider: 'freegg', account: freeggAccount.account })).outcome, 'inactive');
+  assert.equal((await host.rpc('checkin', { provider: 'freegg', account: freeggAccount.account })).outcome, 'ineligible');
   const freeggKeyMethod = freegg.methods.findIndex(method => method.label.includes('模型 API Key'));
   assert.equal((await host.rpc('apiKey', { provider: 'freegg', method: freeggKeyMethod, inputs: { apiKey: key('freegg') } })).ok, true);
 

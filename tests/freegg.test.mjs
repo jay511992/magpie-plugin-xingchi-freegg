@@ -15,14 +15,48 @@ function reply(response, value, status = 200) {
   response.end(JSON.stringify(value));
 }
 
+const REFRESH_COOKIE = 'freegg-refresh-' + 'r'.repeat(24);
+const NEXT_REFRESH_COOKIE = 'freegg-refresh-' + 'n'.repeat(24);
+const ACCESS_TOKEN = 'freegg-access-' + 'a'.repeat(24);
+const SESSION_ID = '00000000-0000-4000-8000-000000000001';
+
+function freeggBundle(state) {
+  return {
+    access_token: ACCESS_TOKEN,
+    token_type: 'Bearer',
+    access_expires_at: Math.floor(Date.now() / 1000) + 900,
+    session: {
+      sid: SESSION_ID,
+      current: true,
+      login_method: 'oauth:github',
+      ip: '127.0.0.1',
+      user_agent: 'magpie-test',
+      created_at: Math.floor(Date.now() / 1000) - 60,
+      last_active_at: Math.floor(Date.now() / 1000),
+      expires_at: Math.floor(Date.now() / 1000) + 30 * 24 * 3600,
+    },
+    user: { id: 51, username: 'freegg-fixture', role: 1, quota: state.quota },
+  };
+}
+
 async function fixture(t, initial = {}) {
-  const state = { requests: [], ...initial };
+  const state = {
+    requests: [],
+    quota: 3750000,
+    quotaAfterAllowance: 3750000 + 250000,
+    allowance: false,
+    refreshAccepted: true,
+    refreshAcceptedOnce: false,
+    ...initial,
+  };
   const server = createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
     const path = new URL(request.url, 'http://localhost').pathname;
     const body = chunks.length ? Buffer.concat(chunks).toString() : undefined;
-    state.requests.push({ method: request.method, path, authorization: request.headers.authorization, body });
+    if (path !== '/api/user/auth/refresh') {
+      state.requests.push({ method: request.method, path, authorization: request.headers.authorization, body });
+    }
     if (state.statusCode) return reply(response, { success: false }, state.statusCode);
     if (state.malformed) return reply(response, { success: true, data: { quota: 'unknown' } });
     if (state.redirect) {
@@ -30,8 +64,22 @@ async function fixture(t, initial = {}) {
       return response.end();
     }
     if (path === '/api/user/self') return reply(response, {
-      success: true, data: { id: 51, username: 'freegg-fixture', quota: 3750000 },
+      success: true,
+      data: { id: 51, username: 'freegg-fixture', quota: state.allowance ? state.quotaAfterAllowance : state.quota },
     });
+    if (path === '/api/user/auth/refresh') {
+      state.requests.push({ method: request.method, path, headers: request.headers });
+      if (!state.refreshAccepted || (state.refreshAcceptedOnce && state.refreshCalls > 0)) {
+        return reply(response, { success: false, code: 'AUTH_SESSION_MISMATCH', message: 'Conflict' }, 409);
+      }
+      state.refreshCalls = (state.refreshCalls ?? 0) + 1;
+      const quota = state.allowance ? state.quotaAfterAllowance : state.quota;
+      const bundle = freeggBundle({ ...state, quota });
+      state.lastBundle = bundle;
+      response.setHeader('set-cookie',
+        `new_api_refresh=${NEXT_REFRESH_COOKIE}; Path=/api/user/auth; HttpOnly; SameSite=Strict`);
+      return reply(response, { success: true, data: bundle });
+    }
     if (path === '/api/status') return reply(response, {
       success: true, data: { checkin_enabled: false, quota_per_unit: 250000 },
     });
@@ -42,8 +90,18 @@ async function fixture(t, initial = {}) {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const origin = `http://127.0.0.1:${server.address().port}`;
   const directory = await mkdtemp(join(tmpdir(), 'magpie-xingchi-freegg-'));
+  const saved = [];
+  const input = { directory, client: { auth: {
+    async set({ path, body }) {
+      saved.push({ id: path.id, body: structuredClone(body) });
+    },
+    async lock(_options, work) {
+      const latest = state.latestAuth ?? { type: 'api', key: API_KEY, accountId: '51', metadata: {} };
+      return work(structuredClone(latest));
+    },
+  } } };
   const plugin = typeof plugins.FreeggPlugin === 'function'
-    ? await plugins.FreeggPlugin({ directory }, {
+    ? await plugins.FreeggPlugin(input, {
       sites: { freegg: { apiBaseUrl: origin, panelBaseUrl: origin, baseUrl: `${origin}/v1` } },
     })
     : undefined;
@@ -52,7 +110,7 @@ async function fixture(t, initial = {}) {
     await new Promise(resolve => server.close(resolve));
     await rm(directory, { recursive: true, force: true });
   });
-  return { plugin, origin, state };
+  return { plugin, origin, state, saved };
 }
 
 test('FreeGG is an independently exported Magpie provider', async () => {
@@ -150,4 +208,92 @@ test('FreeGG cannot send a model key to panel paths or reuse a removed account k
   auth = undefined;
   await assert.rejects(loader.fetch(`${f.origin}/v1/responses`), /API Key/);
   assert.equal(f.state.requests.length, 0);
+});
+
+test('FreeGG GitHub session check-in refreshes once and reports the allowance credit', async t => {
+  const f = await fixture(t, { allowance: true });
+  assert.ok(f.plugin, 'FreeGG provider export is required');
+  const oauthAuth = {
+    type: 'oauth',
+    refresh: REFRESH_COOKIE,
+    expires: Date.now() + 3600_000,
+    accountId: '51',
+    metadata: { externalId: '51', identityLabel: 'freegg-fixture', lastQuota: 3750000 },
+  };
+  f.state.latestAuth = oauthAuth;
+  const result = await f.plugin.auth.checkin(async () => oauthAuth);
+  assert.equal(result.outcome, 'claimed');
+  assert.equal(result.credit, 1);
+  const refresh = f.state.requests.filter(request => request.path === '/api/user/auth/refresh');
+  assert.equal(refresh.length, 1);
+  assert.equal(refresh[0].headers.cookie, `new_api_refresh=${REFRESH_COOKIE}`);
+  assert.equal(refresh[0].headers.origin, f.origin);
+  const saved = f.saved[0];
+  assert.equal(saved.id, 'freegg');
+  assert.equal(saved.body.type, 'oauth');
+  assert.equal(saved.body.refresh, NEXT_REFRESH_COOKIE);
+  assert.equal(saved.body.access, ACCESS_TOKEN);
+  assert.equal(saved.body.expires, f.state.lastBundle.session.expires_at * 1000);
+  assert.equal(saved.body.metadata.lastQuota, 4000000);
+});
+
+test('FreeGG reports done without credit when the allowance was already granted today', async t => {
+  const f = await fixture(t, { allowance: false });
+  const oauthAuth = { type: 'oauth', refresh: REFRESH_COOKIE, expires: Date.now() + 3600_000 };
+  f.state.latestAuth = oauthAuth;
+  const result = await f.plugin.auth.checkin(async () => oauthAuth);
+  assert.equal(result.outcome, 'done');
+  assert.equal(f.state.requests.filter(request => request.path === '/api/user/auth/refresh').length, 1);
+});
+
+test('FreeGG GitHub login rotates the session cookie and reports live balance', async t => {
+  const f = await fixture(t);
+  assert.ok(f.plugin, 'FreeGG provider export is required');
+  const oauthAuth = {
+    type: 'oauth', refresh: REFRESH_COOKIE, expires: Date.now() + 3600_000, accountId: '51',
+    metadata: { externalId: '51', identityLabel: 'freegg-fixture', lastQuota: 3750000 },
+  };
+  f.state.latestAuth = oauthAuth;
+  const result = await f.plugin.auth.usage(async () => oauthAuth);
+  assert.equal(result.balance, '15.00 USD');
+  assert.equal(result.user, 'freegg-fixture');
+  const saved = f.saved[0];
+  assert.equal(saved.id, 'freegg');
+  assert.equal(saved.body.type, 'oauth');
+  assert.equal(saved.body.refresh, NEXT_REFRESH_COOKIE);
+  assert.equal(saved.body.access, ACCESS_TOKEN);
+  assert.equal(saved.body.expires, f.state.lastBundle.session.expires_at * 1000);
+  assert.equal(saved.body.metadata.lastQuota, 3750000);
+  assert.equal(f.state.requests.filter(request => request.path === '/api/user/auth/refresh').length, 1);
+});
+
+test('FreeGG GitHub check-in without a session cookie is ineligible and never calls refresh', async t => {
+  const f = await fixture(t);
+  const result = await f.plugin.auth.checkin(async () => ({ type: 'oauth', expires: 0 }));
+  assert.equal(result.outcome, 'ineligible');
+  assert.equal(f.state.requests.filter(request => request.path === '/api/user/auth/refresh').length, 0);
+});
+
+test('FreeGG session expiry surfaces as expired and keeps the old cookie', async t => {
+  const f = await fixture(t, { refreshAccepted: false });
+  const oauthAuth = { type: 'oauth', refresh: REFRESH_COOKIE, expires: Date.now() + 3600_000 };
+  f.state.latestAuth = oauthAuth;
+  await assert.rejects(
+    f.plugin.auth.checkin(async () => oauthAuth),
+    error => error?.signIn === 'expired'
+  );
+  assert.equal(f.saved.length, 0);
+});
+
+test('FreeGG auth.refresh rotates the cookie for due oauth accounts only', async t => {
+  const f = await fixture(t);
+  const due = { type: 'oauth', refresh: REFRESH_COOKIE, expires: Date.now() - 1000 };
+  f.state.latestAuth = due;
+  const renewed = await f.plugin.auth.refresh(due);
+  assert.equal(renewed.refresh, NEXT_REFRESH_COOKIE);
+  assert.ok(renewed.expires > Date.now());
+  assert.equal(typeof renewed.access, 'string');
+  assert.equal(f.saved[0]?.body?.refresh, NEXT_REFRESH_COOKIE);
+  const apiAuth = { type: 'api', key: API_KEY };
+  assert.deepEqual(await f.plugin.auth.refresh(apiAuth), {});
 });

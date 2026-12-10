@@ -41,6 +41,10 @@ function formatMoney(value) {
   return `${value.toFixed(Math.abs(value) > 0 && Math.abs(value) < 0.01 ? 6 : 2)} USD`;
 }
 
+function number(value) {
+  return typeof value === 'number' || (typeof value === 'string' && value.trim()) ? Number(value) : NaN;
+}
+
 function modelEntry(model, baseUrl) {
   return {
     id: model.id, name: model.display_name ?? model.id,
@@ -102,6 +106,102 @@ export async function createFreeggPlugin(input = {}, options = {}, dependencies 
     return account;
   };
 
+  // FreeGG 的持久凭据是轮换的 new_api_refresh cookie：每次刷新都会吊销旧值并
+  // 通过 Set-Cookie 返回新值；Origin 头必须等于站点 origin（SessionCookieOriginGuard）。
+  async function refreshSession(refreshToken, signal) {
+    let response;
+    try {
+      response = await fetchImpl(new URL('/api/user/auth/refresh', `${site.apiOrigin}/`), {
+        method: 'POST',
+        headers: {
+          accept: 'application/json',
+          origin: site.apiOrigin,
+          cookie: `new_api_refresh=${refreshToken}`
+        },
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(25000)]) : AbortSignal.timeout(25000),
+        redirect: 'error'
+      });
+    } catch {
+      throw new SiteError(signal?.aborted ? 'cancelled' : 'error', 'FreeGG 会话刷新请求失败');
+    }
+    if (response.status === 401 || response.status === 403 || response.status === 409) {
+      const expired = new SiteError('needs_login', 'FreeGG 登录会话已过期，请重新用 GitHub 登录');
+      expired.signIn = 'expired';
+      throw expired;
+    }
+    let body;
+    try { body = await response.json(); } catch { throw new SiteError('error', 'FreeGG 会话刷新响应格式异常'); }
+    const bundle = body?.success === true ? body.data : undefined;
+    const refreshCookie = (response.headers.getSetCookie?.() ?? [])
+      .map(entry => /(?:^|;\s*)new_api_refresh=([^;]+)/.exec(entry)?.[1])
+      .find(Boolean);
+    const access = bundle?.access_token;
+    const expires = Number(bundle?.session?.expires_at);
+    if (!response.ok || !refreshCookie || typeof access !== 'string' || !access ||
+        !Number.isFinite(expires) || expires <= 0) {
+      throw new SiteError('error', 'FreeGG 会话刷新未返回完整的轮换凭据');
+    }
+    return { access, refresh: refreshCookie, expires: expires * 1000 };
+  }
+
+  const rotateSession = async (auth, signal) => {
+    const bundle = await refreshSession(auth.refresh, signal);
+    const profile = await callJson('/api/user/self', { token: bundle.access, signal });
+    return { bundle, profile };
+  };
+
+  function oauthAccount(current, bundle, profile) {
+    const metadata = { ...(current.metadata ?? {}) };
+    if (profile) {
+      const account = accountIdentity(profile);
+      metadata.externalId = account.externalId;
+      metadata.identityLabel = account.identityLabel;
+      const quota = number(profile?.quota);
+      if (Number.isFinite(quota) && quota >= 0) metadata.lastQuota = quota;
+    }
+    return {
+      type: 'oauth',
+      refresh: bundle.refresh,
+      expires: bundle.expires,
+      access: bundle.access,
+      ...(current.accountId ? { accountId: current.accountId } : {}),
+      metadata
+    };
+  }
+
+  function balanceView(profile, signal) {
+    const quota = number(profile?.quota);
+    if (!Number.isFinite(quota) || quota < 0) {
+      throw new SiteError('error', 'FreeGG 未返回可确认的余额额度');
+    }
+    return callJson('/api/status', { anonymous: true, signal }).then(status => {
+      const quotaPerUnit = number(status.quota_per_unit);
+      if (!Number.isFinite(quotaPerUnit) || quotaPerUnit <= 0) {
+        throw new SiteError('error', 'FreeGG 未返回可确认的余额额度');
+      }
+      const balance = quota / quotaPerUnit;
+      return {
+        user: accountIdentity(profile).identityLabel, plan: 'FreeGG', balance: formatMoney(balance),
+        windows: [
+          { name: '账户余额', balance, unit: 'USD' },
+          { name: '每日签到', display: status.checkin_enabled ? '站点已开放签到，请使用原浏览器助手执行' : 'GitHub 登录账号每天首次使用时会自动发放补贴', aside: true }
+        ]
+      };
+    });
+  }
+
+  // 轮换后的新 cookie 必须立刻持久化，否则下一次调用会拿着已被吊销的旧值撞 401。
+  // 锁内发现别的调用方已经推进了会话时，保留对方的进度，不回写旧链。
+  async function persistRotation(current, bundle) {
+    const authClient = input?.client?.auth;
+    if (typeof authClient?.lock !== 'function' || typeof authClient?.set !== 'function') return;
+    await authClient.lock({ path: { id: 'freegg' } }, async latest => {
+      const latestAuth = latest && typeof latest === 'object' ? latest : current;
+      if (latestAuth?.type !== 'oauth' || !latestAuth.refresh || latestAuth.refresh !== current.refresh) return;
+      await authClient.set({ path: { id: 'freegg' }, body: oauthAccount(latestAuth, bundle, null) });
+    });
+  }
+
   const readModels = async (key, signal) => {
     let response;
     try {
@@ -138,6 +238,25 @@ export async function createFreeggPlugin(input = {}, options = {}, dependencies 
   async function usage(getAuth, _provider, { signal } = {}) {
     const initial = await getAuth();
     try {
+      if (initial?.type === 'oauth' && initial.refresh) {
+        return await serial(initial.metadata?.externalId ?? initial.refresh, async () => {
+          const authClient = input?.client?.auth;
+          if (typeof authClient?.lock !== 'function' || typeof authClient?.set !== 'function') {
+            throw new SiteError('error', 'Magpie 宿主不支持账号持久化，无法安全续期 GitHub 会话');
+          }
+          const rotated = await authClient.lock({ path: { id: 'freegg' } }, async latest => {
+            const current = latest && typeof latest === 'object' ? latest : initial;
+            if (current?.type !== 'oauth' || !current.refresh) return undefined;
+            const { bundle, profile } = await rotateSession(current, signal);
+            await authClient.set({ path: { id: 'freegg' }, body: oauthAccount(current, bundle, profile) });
+            return profile;
+          });
+          if (!rotated) {
+            return { error: '该 FreeGG 账号没有 GitHub 登录会话，无法查询余额', windows: [] };
+          }
+          return balanceView(rotated, signal);
+        });
+      }
       const token = initial?.panelToken;
       if (!token) {
         return {
@@ -156,8 +275,6 @@ export async function createFreeggPlugin(input = {}, options = {}, dependencies 
         if (initial.metadata?.externalId && account.externalId !== initial.metadata.externalId) {
           throw new SiteError('needs_login', 'FreeGG 返回了另一个账号，请确认网站登录后重新添加');
         }
-        const number = value => typeof value === 'number' || (typeof value === 'string' && value.trim())
-          ? Number(value) : NaN;
         const quota = number(profile.quota);
         const quotaPerUnit = number(status.quota_per_unit);
         if (!Number.isFinite(quota) || quota < 0 || !Number.isFinite(quotaPerUnit) || quotaPerUnit <= 0) {
@@ -178,12 +295,53 @@ export async function createFreeggPlugin(input = {}, options = {}, dependencies 
   }
 
   async function checkin(getAuth, _provider, { signal } = {}) {
-    void getAuth;
-    void signal;
-    return { outcome: 'inactive', message: 'FreeGG 当前未开放签到，仅支持余额刷新' };
+    const auth = await getAuth().catch(() => undefined);
+    if (auth?.type !== 'oauth' || !auth.refresh) {
+      return {
+        outcome: auth?.type === 'oauth' ? 'ineligible' : 'inactive',
+        message: auth?.type === 'oauth'
+          ? '该 FreeGG GitHub 账号缺少会话 Cookie，请重新用 GitHub 登录后再领取每日补贴'
+          : 'FreeGG GitHub 登录账号才支持每日补贴；模型 Key 或令牌账号请用余额刷新'
+      };
+    }
+    const authClient = input?.client?.auth;
+    if (typeof authClient?.lock !== 'function' || typeof authClient?.set !== 'function') {
+      return { outcome: 'failed', message: 'Magpie 宿主不支持账号持久化，无法保存续期后的会话' };
+    }
+    return authClient.lock({ path: { id: 'freegg' } }, async latest => {
+      const current = latest && typeof latest === 'object' ? latest : auth;
+      if (current?.type !== 'oauth' || !current.refresh) {
+        return { outcome: 'ineligible', message: '该 FreeGG 账号没有 GitHub 登录会话，无法领取每日补贴' };
+      }
+      const { bundle, profile } = await rotateSession(current, signal);
+      const quota = number(profile.quota);
+      if (!Number.isFinite(quota) || quota < 0) {
+        throw new SiteError('error', 'FreeGG 未返回可确认的余额额度');
+      }
+      const baseline = number(current.metadata?.lastQuota);
+      const delta = Number.isFinite(baseline) ? quota - baseline : 0;
+      await authClient.set({ path: { id: 'freegg' }, body: oauthAccount(current, bundle, profile) });
+      if (delta > 0) {
+        const status = await callJson('/api/status', { anonymous: true, signal });
+        const quotaPerUnit = number(status.quota_per_unit);
+        const credit = Number.isFinite(quotaPerUnit) && quotaPerUnit > 0 ? delta / quotaPerUnit : NaN;
+        if (!Number.isFinite(credit)) {
+          return { outcome: 'done', message: '已续期会话并保存最新余额；站点未返回可换算的额度单位' };
+        }
+        return { outcome: 'claimed', credit };
+      }
+      return { outcome: 'done', message: '已续期 FreeGG 会话；本次未检测到新增补贴' };
+    }).catch(error => {
+      if (error?.signIn === 'expired' || error?.code === 'needs_login') throw error;
+      throw new SiteError('error', `FreeGG 每日补贴失败：${error?.message ?? '请稍后重试'}`);
+    });
   }
 
   const methods = [
+    ...(typeof browserLogin === 'function' ? [{
+      id: 'github', type: 'oauth', label: 'FreeGG GitHub 登录（每日补贴）',
+      authorize: async () => await browserLogin(site),
+    }] : []),
     {
       id: 'session', type: 'api', label: 'FreeGG 长期只读令牌（余额）',
       prompts: [{ type: 'password', key: 'accessToken', message: '安全设置中生成的长期令牌（只读本人资料）' }],
@@ -212,7 +370,12 @@ export async function createFreeggPlugin(input = {}, options = {}, dependencies 
     },
     auth: {
       provider: 'freegg', icon, methods, usage, checkin,
-      async refresh() { return {}; },
+      async refresh(auth) {
+        if (auth?.type !== 'oauth' || !auth.refresh) return {};
+        const bundle = await refreshSession(auth.refresh);
+        await persistRotation(auth, bundle);
+        return { refresh: bundle.refresh, expires: bundle.expires, access: bundle.access };
+      },
       async loader(getAuth) {
         const initial = await getAuth();
         if (!initial?.key) return {};

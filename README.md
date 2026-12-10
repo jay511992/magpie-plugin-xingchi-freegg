@@ -42,10 +42,11 @@ magpie plugin use magpie-plugin-xingchi-freegg xingchi
 
 ## FreeGG：余额令牌与模型 Key 分开添加
 
+- **GitHub 登录（每日补贴）**：浏览器窗口打开 FreeGG 登录页，用 GitHub 完成授权。插件读取轮换后的会话 Cookie 并保存；账号每天首次被使用时自动续期会话，站点会发放每日补贴，余额按补贴后额度显示。
 - **长期只读令牌（余额）**：填写 FreeGG 安全设置生成的长期令牌。插件读取 `/api/user/self`，结合 `/api/status` 的 `quota_per_unit` 显示本人 USD 余额。
 - **模型 API Key（模型调用）**：单独填写模型 Key，验证实时 `/v1/models` 目录。该 Key 不用于面板余额查询。
 
-余额账号不提供模型目录。模型账号需要查余额时，再添加只读令牌账号。FreeGG 的签到钩子当前返回 `inactive`；本插件未实现 FreeGG 领取接口。
+余额账号不提供模型目录。模型账号需要查余额时，再添加只读令牌账号。GitHub 登录账号的每日补贴由站点在会话续期时自动发放，插件不提交领取请求。
 
 模型请求只能发往配置的同源模型路径；跨域或面板路径会被拒绝，不自动跟随重定向。
 
