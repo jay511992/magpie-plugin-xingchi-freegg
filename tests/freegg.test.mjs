@@ -83,6 +83,20 @@ async function fixture(t, initial = {}) {
     if (path === '/api/status') return reply(response, {
       success: true, data: { checkin_enabled: false, quota_per_unit: 250000 },
     });
+    if (path === '/api/token/' && request.method === 'GET') {
+      const tokens = state.tokens ?? [{
+        id: 7, status: 1, key: 'sk-' + 'x'.repeat(40), unlimited_quota: true,
+        expired_time: -1, name: 'default',
+      }];
+      return reply(response, { success: true, data: { items: tokens, total: tokens.length } });
+    }
+    if (/^\/api\/token\/\d+\/key$/.test(path) && request.method === 'POST') {
+      const id = Number(path.split('/')[3]);
+      const token = (state.tokens ?? []).find(entry => entry.id === id);
+      if (!token) return reply(response, { success: false, message: 'not found' }, 404);
+      if (state.maskTokenKeys) return reply(response, { success: true, data: token.key });
+      return reply(response, { success: true, data: token.fullKey ?? token.key });
+    }
     if (path === '/v1/models') return reply(response, { data: [{ id: 'gpt-fixture', display_name: 'Fixture Model' }] });
     if (path === '/v1/responses') return reply(response, { id: 'fixture-response' });
     return reply(response, { error: `Unexpected fixture request: ${request.method} ${path}` }, 404);
@@ -304,4 +318,56 @@ test('FreeGG auth.refresh rotates the cookie for due oauth accounts only', async
   assert.equal(f.saved[0]?.body?.refresh, NEXT_REFRESH_COOKIE);
   const apiAuth = { type: 'api', key: API_KEY };
   assert.deepEqual(await f.plugin.auth.refresh(apiAuth), {});
+});
+
+test('FreeGG oauth models discover an enabled token key and load the catalog', async t => {
+  const f = await fixture(t, {
+    tokens: [{ id: 7, status: 1, key: '', fullKey: API_KEY, unlimited_quota: true, expired_time: -1 }],
+  });
+  assert.ok(f.plugin, 'FreeGG provider export is required');
+  const oauthAuth = {
+    type: 'oauth', refresh: REFRESH_COOKIE, expires: Date.now() + 3600_000,
+    access: ACCESS_TOKEN, accountId: '51', metadata: { externalId: '51' },
+  };
+  f.state.latestAuth = oauthAuth;
+  const models = await f.plugin.provider.models({}, { auth: oauthAuth });
+  assert.deepEqual(Object.keys(models), ['gpt-fixture']);
+  const tokenKeyCalls = f.state.requests.filter(request => request.path === '/api/token/7/key');
+  assert.equal(tokenKeyCalls.length, 1);
+  assert.equal(tokenKeyCalls[0].authorization, `Bearer ${ACCESS_TOKEN}`);
+  const saved = f.saved.at(-1);
+  assert.equal(saved?.body?.metadata?.modelKey, API_KEY);
+});
+
+test('FreeGG oauth models prefer an existing metadata key and skip discovery', async t => {
+  const f = await fixture(t);
+  const oauthAuth = {
+    type: 'oauth', refresh: REFRESH_COOKIE, expires: Date.now() + 3600_000,
+    access: ACCESS_TOKEN, accountId: '51', metadata: { externalId: '51', modelKey: API_KEY },
+  };
+  f.state.latestAuth = oauthAuth;
+  const models = await f.plugin.provider.models({}, { auth: oauthAuth });
+  assert.deepEqual(Object.keys(models), ['gpt-fixture']);
+  assert.equal(f.state.requests.filter(request => request.path.startsWith('/api/token')).length, 0);
+});
+
+test('FreeGG oauth models skip disabled or expired tokens and report the empty result', async t => {
+  const f = await fixture(t, {
+    tokens: [
+      { id: 1, status: 2, key: '', fullKey: API_KEY, expired_time: -1 },
+      { id: 2, status: 1, key: '', fullKey: API_KEY, expired_time: Math.floor(Date.now() / 1000) - 100 },
+      { id: 3, status: 1, key: '', fullKey: API_KEY, expired_time: -1 },
+    ],
+    maskTokenKeys: false,
+  });
+  const oauthAuth = {
+    type: 'oauth', refresh: REFRESH_COOKIE, expires: Date.now() + 3600_000,
+    access: ACCESS_TOKEN, accountId: '51', metadata: { externalId: '51' },
+  };
+  f.state.latestAuth = oauthAuth;
+  const models = await f.plugin.provider.models({}, { auth: oauthAuth });
+  assert.deepEqual(Object.keys(models), ['gpt-fixture']);
+  assert.ok(f.state.requests.some(request => request.path === '/api/token/3/key'));
+  assert.ok(!f.state.requests.some(request => request.path === '/api/token/1/key'));
+  assert.ok(!f.state.requests.some(request => request.path === '/api/token/2/key'));
 });

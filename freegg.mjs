@@ -68,9 +68,16 @@ export async function createFreeggPlugin(input = {}, options = {}, { fetchImpl: 
   }
 
   async function callJson(path, { token, anonymous = false, signal } = {}) {
+    const data = await callJsonMethod(path, { token, anonymous, signal, method: 'GET' });
+    if (!data || typeof data !== 'object' || Array.isArray(data)) throw new SiteError('error');
+    return data;
+  }
+
+  async function callJsonMethod(path, { token, anonymous = false, signal, method = 'GET' } = {}) {
     let response;
     try {
       response = await fetchImpl(new URL(path, `${site.apiOrigin}/`), {
+        method,
         headers: {
           accept: 'application/json',
           ...(anonymous ? {} : { authorization: `Bearer ${token}` })
@@ -85,7 +92,7 @@ export async function createFreeggPlugin(input = {}, options = {}, { fetchImpl: 
     if (response.status === 403) throw new SiteError('needs_attention');
     let body;
     try { body = await response.json(); } catch { throw new SiteError('error'); }
-    if (!response.ok || body?.success !== true || !body.data || typeof body.data !== 'object' || Array.isArray(body.data)) {
+    if (!response.ok || body?.success !== true || body.data === undefined || body.data === null) {
       throw new SiteError('error');
     }
     return body.data;
@@ -224,6 +231,40 @@ export async function createFreeggPlugin(input = {}, options = {}, { fetchImpl: 
   const catalog = async (key, signal) => Object.fromEntries(
     (await readModels(key, signal)).map(model => [model.id, modelEntry(model, site.baseUrl)])
   );
+
+  // GitHub 登录账号自动带上模型:用面板会话读取已有令牌,选一个启用且
+  // 未过期的完整 key 挂到账号上;绝不创建或修改令牌。
+  async function discoverModelKey(auth, signal) {
+    const token = auth?.access ?? '';
+    if (!token) throw new SiteError('needs_login', 'FreeGG 会话缺少访问令牌,请重新 GitHub 登录');
+    const list = await callJson('/api/token/?p=1&size=100', { token, signal });
+    const items = Array.isArray(list?.items) ? list.items : Array.isArray(list) ? list : [];
+    const now = Math.floor(Date.now() / 1000);
+    const usable = items.filter(item =>
+      Number(item?.status) === 1 &&
+      (Number(item?.expired_time) === -1 || Number(item?.expired_time) > now)
+    );
+    const preferred = usable.find(item => item?.name === 'default') ?? usable[0];
+    if (!preferred?.id) return undefined;
+    const detail = await callJsonMethod(`/api/token/${preferred.id}/key`, { token, signal, method: 'POST' });
+    const key = typeof detail === 'string' ? detail : detail?.key;
+    if (typeof key !== 'string' || !key.startsWith('sk-')) return undefined;
+    return key;
+  }
+
+  async function persistModelKey(current, key) {
+    const authClient = input?.client?.auth;
+    if (typeof authClient?.lock !== 'function' || typeof authClient?.set !== 'function') return;
+    await authClient.lock({ path: { id: 'freegg' } }, async latest => {
+      const latestAuth = latest && typeof latest === 'object' ? latest : current;
+      if (latestAuth?.type !== 'oauth' || !latestAuth.refresh) return;
+      if (latestAuth.metadata?.modelKey === key) return;
+      await authClient.set({
+        path: { id: 'freegg' },
+        body: { ...oauthAccount(latestAuth, { refresh: latestAuth.refresh, expires: latestAuth.expires, access: latestAuth.access }, null), metadata: { ...latestAuth.metadata, modelKey: key } },
+      });
+    });
+  }
 
   async function signIn(values, signal) {
     const token = normalizedToken(values.accessToken);
@@ -406,8 +447,19 @@ export async function createFreeggPlugin(input = {}, options = {}, { fetchImpl: 
     provider: {
       id: 'freegg',
       async models(_provider, { auth, signal } = {}) {
-        if (auth?.type !== 'api' || !auth.key) return {};
-        return catalog(auth.key, signal);
+        if (auth?.type === 'api') {
+          if (!auth.key) return {};
+          return catalog(auth.key, signal);
+        }
+        if (auth?.type !== 'oauth' || !auth.refresh) return {};
+        // GitHub 账号:优先用已保存的模型 key;没有则用面板会话发现一次。
+        let key = auth.metadata?.modelKey;
+        if (!key) {
+          key = await discoverModelKey(auth, signal);
+          if (!key) return {};
+          await persistModelKey(auth, key);
+        }
+        return catalog(key, signal);
       }
     },
     // Kept on the factory result, not exported from index: the host treats
