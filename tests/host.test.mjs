@@ -39,7 +39,7 @@ async function hostFixture(t, executable) {
   const nextRefresh = 'fixture-next-refresh-' + 'f'.repeat(24);
   const claimed = new Set([2]);
   const traffic = [];
-  const state = { claimPosts: 0, refreshPosts: 0, expired: false };
+  const state = { claimPosts: 0, refreshPosts: 0, expired: false, perksDone: false };
   const server = createServer(async (request, response) => {
     try {
       const chunks = [];
@@ -56,6 +56,20 @@ async function hostFixture(t, executable) {
         response.end(JSON.stringify(value));
       };
       const panel = data => json({ code: 0, data });
+      if (source === 'https://jarvisai.to') {
+        if (path === '/api/v1/user/profile' || path.startsWith('/perks/api/')) {
+          assert.equal(authorization, renewed);
+        }
+        if (path === '/v1/models') assert.equal(authorization, key(1));
+        if (path === '/perks/api/status' && request.method === 'GET') {
+          return json({ user: { id: 1 }, checkin: { today: '20261214', done: state.perksDone, amount: 5 } });
+        }
+        if (path === '/perks/api/checkin' && request.method === 'POST') {
+          state.claimPosts++;
+          state.perksDone = true;
+          return json({ amount: 5, streak: 2 });
+        }
+      }
       if (source === 'https://openminds.one') {
         assert.equal(request.headers['x-user-ui-request'], path.startsWith('/api/v1/') ? '1' : undefined);
         if (state.expired && authorization === token(1) && path.startsWith('/api/v1/')) return json({ code: 401 }, 401);
@@ -175,11 +189,11 @@ test('JarvisAI signs in, refreshes the catalog and streams Responses in Magpie',
   const providers = await host.rpc('providers', scope);
   assert.deepEqual(providers.map(provider => provider.id).sort(), [...suppliers].sort());
   const jarvis = providers.find(provider => provider.id === 'jarvisai');
-  assert.equal(jarvis.methods.length, 1);
-  assert.equal(jarvis.methods[0].type, 'api');
+  assert.deepEqual(jarvis.methods.map(method => method.type), ['api', 'oauth']);
   assert.match(jarvis.methods[0].label, /API Key/);
-  assert.equal(jarvis.usage, false);
-  assert.equal(jarvis.checkin, false);
+  assert.match(jarvis.methods[1].label, /网页登录/);
+  assert.equal(jarvis.usage, true);
+  assert.equal(jarvis.checkin, true);
   assert.equal(traffic.length, 0);
   const account = await host.rpc('apiKey', { provider: 'jarvisai', method: 0, inputs: { apiKey: key(1) } });
   assert.equal(account.ok, true, account.error);
@@ -203,6 +217,55 @@ test('JarvisAI signs in, refreshes the catalog and streams Responses in Magpie',
   assert.deepEqual(traffic.map(({ method, path }) => `${method} ${path}`), [
     'GET /v1/models', 'GET /v1/models', 'POST /v1/responses',
   ]);
+});
+
+test('JarvisAI OAuth renews, shows balance and checks in once across a Magpie restart', { timeout: 60000 }, async t => {
+  const executable = await runtime();
+  if (!executable) return t.skip('Set MAGPIE_HOST and MAGPIE_BUN to run the installed Magpie host');
+  const { launch, traffic, key, token, refresh, renewed, nextRefresh, state, authPath } = await hostFixture(t, executable);
+  const account = { provider: 'jarvisai', account: 'jarvisai#web' };
+  await writeFile(authPath, JSON.stringify({
+    [account.account]: {
+      // Inside Magpie's five-minute renewal window, outside the plugin's one-minute fallback.
+      type: 'oauth', accountId: '1', access: token(1), refresh, expires: Date.now() + 3 * 60_000,
+      metadata: { modelKey: key(1), externalId: '1', identityLabel: 'old label' },
+    },
+  }));
+
+  const host = await launch();
+  const wallet = await host.rpc('usage', account);
+  assert.equal(wallet.error, '');
+  assert.equal(wallet.balance, '21.00 USD');
+  assert.equal(wallet.windows[0].balance, 21);
+  assert.equal(wallet.windows[0].unit, 'USD');
+  assert.equal(state.refreshPosts, 1);
+  assert.equal(state.claimPosts, 0);
+  const first = await host.rpc('checkin', account);
+  assert.equal(first.outcome, 'claimed', first.message);
+  assert.equal(first.credit, 5);
+  assert.equal((await host.rpc('checkin', account)).outcome, 'done');
+  assert.equal(state.claimPosts, 1);
+  await host.stop();
+
+  const saved = JSON.parse(await readFile(authPath, 'utf8'))[account.account];
+  assert.equal(saved.type, 'oauth');
+  assert.equal(saved.access, renewed);
+  assert.equal(saved.refresh, nextRefresh);
+  assert.ok(saved.expires > Date.now());
+  assert.equal(saved.metadata.externalId, '1');
+  assert.equal(saved.metadata.identityLabel, 'account-1');
+  assert.equal(saved.metadata.modelKey, key(1));
+  assert.equal(saved.metadata.lastCheckinDate, '20261214');
+  assert.equal(saved.metadata.pendingCheckinDate, null);
+
+  // A stale site status must not undo the confirmation saved before restart.
+  state.perksDone = false;
+  const restarted = await launch();
+  assert.equal((await restarted.rpc('checkin', account)).outcome, 'done');
+  assert.equal((await restarted.rpc('usage', account)).balance, '21.00 USD');
+  assert.equal(state.claimPosts, 1);
+  assert.equal(state.refreshPosts, 1);
+  assert.ok(traffic.every(request => request.source === 'https://jarvisai.to'));
 });
 
 test('Magpie loads all ten providers and persists API accounts through models, claims and restart', { timeout: 60000 }, async t => {

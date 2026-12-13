@@ -233,6 +233,158 @@ export function cdpCommand(
   })
 }
 
+const JARVIS_AUTH_PATHS = new Set([
+  "/api/v1/auth/login",
+  "/api/v1/auth/login/2fa",
+  "/api/v1/auth/refresh",
+])
+
+function parseJarvisAuthBundle(body) {
+  let payload
+  try {
+    payload = JSON.parse(body)
+  } catch {
+    return null
+  }
+  if (Object.hasOwn(payload ?? {}, "code") && payload.code !== 0) return null
+  const data = payload?.code === 0 && payload?.data && typeof payload.data === "object"
+    ? payload.data
+    : payload?.data && typeof payload.data === "object" ? payload.data : payload
+  const accessToken = typeof data?.access_token === "string" ? data.access_token.trim() : ""
+  const refreshToken = typeof data?.refresh_token === "string" ? data.refresh_token.trim() : ""
+  const expiresIn = Number(data?.expires_in)
+  if (!accessToken || !refreshToken || !Number.isFinite(expiresIn) || expiresIn <= 0) return null
+  return {
+    accessToken,
+    refreshToken,
+    expiresAt: Date.now() + expiresIn * 1000,
+    email: typeof data?.user?.email === "string" ? data.user.email : undefined,
+    user: data?.user && typeof data.user === "object" ? data.user : undefined,
+  }
+}
+
+// JarvisAI login responses already contain access_token, refresh_token and expires_in.
+// Capture those responses through CDP's Network domain so Cloudflare and the site
+// handle the login normally; this path never evaluates page JavaScript or storage.
+export async function captureJarvisAISession(
+  session,
+  {
+    origin = "https://jarvisai.to",
+    timeoutMs = 5 * 60 * 1000,
+    pollMs = 500,
+    WebSocketImpl = globalThis.WebSocket,
+    cdpTargetImpl = cdpTarget,
+  } = {},
+) {
+  const port = Number(session?.port)
+  if (!Number.isFinite(port) || port <= 0) throw new Error("JarvisAI 登录会话缺少调试端口")
+  const siteOrigin = new URL(origin).origin
+  const deadline = Date.now() + timeoutMs
+  let target = null
+  while (Date.now() < deadline && session?.isActive?.() !== false) {
+    target = await cdpTargetImpl(port, `${siteOrigin}/`)
+    if (target?.webSocketDebuggerUrl) break
+    await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, Math.max(1, deadline - Date.now()))))
+  }
+  if (!target?.webSocketDebuggerUrl) {
+    throw new Error("JarvisAI 登录页未就绪或已关闭")
+  }
+
+  return new Promise((resolve, reject) => {
+    let ws
+    let settled = false
+    let nextId = 1
+    let enableId = 0
+    let enableTimer
+    const timer = setTimeout(() => finish(new Error("JarvisAI 网页登录超时，请重新发起登录")), Math.max(1, deadline - Date.now()))
+    const requests = new Map()
+    const inFlight = new Set()
+    const pendingCommands = new Map()
+
+    function finish(error, value) {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      clearTimeout(enableTimer)
+      try {
+        ws?.close()
+      } catch {}
+      if (error) reject(error)
+      else resolve(value)
+    }
+
+    try {
+      ws = new WebSocketImpl(target.webSocketDebuggerUrl)
+    } catch (error) {
+      finish(error)
+      return
+    }
+
+    ws.onopen = () => {
+      enableId = nextId++
+      enableTimer = setTimeout(() => finish(new Error("无法监听 JarvisAI 网页登录响应")), 5000)
+      ws.send(JSON.stringify({ id: enableId, method: "Network.enable", params: {} }))
+    }
+    ws.onerror = () => finish(new Error("JarvisAI 网页登录监听连接失败"))
+    ws.onclose = () => {
+      if (!settled) finish(new Error("JarvisAI 登录浏览器已关闭，未捕获到完整登录响应"))
+    }
+    ws.onmessage = (event) => {
+      let message
+      try {
+        message = JSON.parse(String(event.data))
+      } catch {
+        return
+      }
+
+      if (message.id === enableId) {
+        clearTimeout(enableTimer)
+        if (message.error) finish(new Error("无法监听 JarvisAI 网页登录响应"))
+        return
+      }
+
+      if (Number.isInteger(message.id) && pendingCommands.has(message.id)) {
+        const requestId = pendingCommands.get(message.id)
+        pendingCommands.delete(message.id)
+        inFlight.delete(requestId)
+        if (message.error || typeof message.result?.body !== "string") return
+        const responseBody = message.result.base64Encoded
+          ? Buffer.from(message.result.body, "base64").toString("utf8")
+          : message.result.body
+        const found = parseJarvisAuthBundle(responseBody)
+        if (found) finish(null, found)
+        return
+      }
+
+      const params = message.params
+      if (message.method === "Network.responseReceived" && params?.response?.url) {
+        try {
+          const responseUrl = new URL(params.response.url)
+          if (responseUrl.origin !== siteOrigin || !JARVIS_AUTH_PATHS.has(responseUrl.pathname) ||
+              params.response.status < 200 || params.response.status >= 400) return
+          requests.set(params.requestId, responseUrl.pathname)
+        } catch {}
+        return
+      }
+
+      if (message.method === "Network.loadingFinished" && requests.has(params?.requestId) &&
+          !inFlight.has(params.requestId)) {
+        const id = nextId++
+        inFlight.add(params.requestId)
+        pendingCommands.set(id, params.requestId)
+        ws.send(JSON.stringify({
+          id,
+          method: "Network.getResponseBody",
+          params: { requestId: params.requestId },
+        }))
+      } else if (message.method === "Network.loadingFailed") {
+        requests.delete(params?.requestId)
+        inFlight.delete(params?.requestId)
+      }
+    }
+  })
+}
+
 export function waitForExit(child, timeoutMs) {
   if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve()
   return new Promise((resolve) => {
@@ -331,6 +483,9 @@ export async function openBrowserSession(
     profilePath: profileDir,
     port,
     close,
+    isActive() {
+      return !closed && !exited
+    },
     async evaluate(expression) {
       const target = await cdpTarget(port, targetPrefix)
       if (!target?.webSocketDebuggerUrl) return null

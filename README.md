@@ -34,7 +34,7 @@ magpie plugin use magpie-plugin-xingchi-freegg xingchi
 | `openminds` | [OpenMinds](https://openminds.one) | 浏览器、API Key、网页令牌；新增每日领取 |
 | `freegg` | [FreeGG](https://freegg.app) | 长期只读令牌查询余额；独立模型 API Key |
 | `yonghe` | [雍和AI](https://a.12300.top/dashboard) | 浏览器、API Key、网页令牌；站点签到组件接口 |
-| `jarvisai` | [JarvisAI](https://jarvisai.to) | Codex（GPT）分组的模型 API Key；余额与签到暂未接入 |
+| `jarvisai` | [JarvisAI](https://jarvisai.to) | 模型 API Key；网页登录后可查余额、每日签到 |
 
 登录命令为 `magpie plugin login <供应商 ID>`。模型前缀也是对应 ID，例如 `openminds/…`、`yonghe/…`、`jarvisai/…`。原七站和雍和AI 以邮箱区分同站多账号；早期保存在 `xingchi` 下、带有站点元数据的账号仍按原站点路由。
 
@@ -52,15 +52,17 @@ GitHub 登录账号会自动带上模型：插件用面板会话读取你已有�
 
 模型请求只能发往配置的同源模型路径；跨域或面板路径会被拒绝，不自动跟随重定向。
 
-## JarvisAI：仅接入模型 API
+## JarvisAI：模型、余额与每日签到
 
 ```sh
 magpie plugin login jarvisai
 ```
 
-在 JarvisAI 控制台创建 API Key 时选择 **Codex（GPT）** 分组，然后在 Magpie 中选择“JarvisAI API Key”并粘贴。插件验证 Key 后读取 `/v1/models`，目录以该 Key 实际可用的模型为准；[官方教程](https://jarvisai.to/guide/)列出的模型包括 `gpt-6.1-sol`、`gpt-6.3-astra` 和上一代 `gpt-6-astra`。新账号初始余额为 0，站点建议先到[签到页](https://jarvisai.to/perks/)手动领取；本插件暂不自动签到。
+在 JarvisAI 控制台创建 API Key 时选择 **Codex（GPT）** 分组。只用模型时，在 Magpie 选择“JarvisAI API Key”并粘贴；若还要查余额和签到，选择“JarvisAI 网页登录”，粘贴同一把模型 Key，再在弹出的浏览器中手动完成 Cloudflare 验证和网站登录。网页登录账号会同时保存网站会话和模型 Key；原 API Key 登录入口仍可单独用于模型调用。
 
-模型调用固定使用 `https://jarvisai.to/v1/responses`，只支持流式 Responses 请求；不会改用 Chat Completions，也不会自动重试。请求会保留 ua-switcher 已注入的身份头；缺少时才按插件 `userAgent` 选项补齐。该供应商目前只接入 API Key、模型目录和模型调用，网页登录、余额与签到暂未接入。官网说明服务会话上限为 27 万 tokens，并建议在约 25 万时 compact；这是站点会话限制，不代表模型固有上下文窗口。当前插件暴露 low、medium、high、xhigh 推理档；官网的 `gpt-6.3-astra` persistent 档需要 Codex CLI 0.177.0 或更新版本，暂未在插件中开放。
+插件验证 Key 后读取 `/v1/models`，目录以该 Key 实际可用的模型为准；[官方教程](https://jarvisai.to/guide/)列出的模型包括 `gpt-6.1-sol`、`gpt-6.3-astra` 和上一代 `gpt-6-astra`。余额从网站个人资料读取，按美元显示；刷新余额不会提交签到。每日签到先读 `GET /perks/api/status`，已签到时不提交；未签到时只发一次 `POST /perks/api/checkin`，随后再查状态确认。请求结果不明时当天会保留待确认标记，不会自动重复提交。
+
+模型调用固定使用 `https://jarvisai.to/v1/responses`，只支持流式 Responses 请求；不会改用 Chat Completions，也不会自动重试。请求会保留 ua-switcher 已注入的身份头；缺少时才按插件 `userAgent` 选项补齐。官网说明服务会话上限为 27 万 tokens，并建议在约 25 万时 compact；这是站点会话限制，不代表模型固有上下文窗口。当前插件暴露 low、medium、high、xhigh 推理档；官网的 `gpt-6.3-astra` persistent 档需要 Codex CLI 0.177.0 或更新版本，暂未在插件中开放。
 
 使用前也请留意 JarvisAI 的隐私说明：站点会记录发送给模型的内容，并用于额度结算、处理故障、识别刷量以及研究和改进模型。不要在提示词中粘贴密码或密钥。
 
@@ -143,7 +145,7 @@ Windows 打包脚本生成 npm TGZ、ZIP 和可安装目录，位置记录在 `d
 
 宿主测试自动发现本机 Magpie 的 Bun 和插件宿主，也可设置 `MAGPIE_BUN`、`MAGPIE_HOST`。它使用独立临时账号文件，网络仅连接本地 HTTP fixture；未安装宿主时该项会跳过。设置 `MAGPIE_PLUGIN_UNDER_TEST` 可检查解压后的打包目录或实际安装目录。测试记录放在系统临时目录，或 `MAGPIE_TEST_OUTPUT` 指定的目录。
 
-本地测试用例包含十个供应商注册、JarvisAI API Key 与流式 Responses、FreeGG 余额与模型 Key 分离、OpenMinds 旧账号/续期、异号续期拒绝、重定向领取保护、单次领取、模型工具调用与 SSE，以及宿主重启后的凭据保存。ChatflowsAI 用例包含增量文本与工具事件、旧缓冲选项、旧账号路由、未带结束事件的 SSE 原样转发和 cyber_policy 终止。雍和AI 用例包含站点隔离、面板请求头、签到字段、已签到时不再提交、领取结果不明、余额刷新不签到、无主动模型探测及 cyber_policy 终止。真实站点登录、真实模型调用、领取到账和次日调度仍需按下列清单验收。
+本地测试用例包含十个供应商注册、JarvisAI 模型 Key 与网页会话配对、余额只读、轮换续期、已签到不提交、单次签到与结果不明保护，以及流式 Responses；还覆盖 FreeGG 余额与模型 Key 分离、OpenMinds 旧账号/续期、异号续期拒绝、重定向领取保护、单次领取、模型工具调用与 SSE，以及宿主重启后的凭据保存。ChatflowsAI 用例包含增量文本与工具事件、旧缓冲选项、旧账号路由、未带结束事件的 SSE 原样转发和 cyber_policy 终止。雍和AI 用例包含站点隔离、面板请求头、签到字段、已签到时不再提交、领取结果不明、余额刷新不签到、无主动模型探测及 cyber_policy 终止。真实站点登录、真实模型调用、领取到账和次日调度仍需按下列清单验收。
 
 ### 真实环境验收清单
 
@@ -157,8 +159,16 @@ Windows 打包脚本生成 npm TGZ、ZIP 和可安装目录，位置记录在 `d
 - [ ] 雍和AI 账号独立显示余额和签到状态；刷新模型目录不产生模型生成请求，余额刷新不提交签到。
 - [ ] 用户允许实际领取后，核对雍和AI 签到到账与当天再次签到的已领取状态；开启每日签到后核对次日调度。
 - [ ] JarvisAI 用 Codex（GPT）分组的 Key 刷新目录，确认可见模型与 `/v1/models` 返回一致，并完成一次流式 Responses 调用。
+- [ ] JarvisAI 选择“网页登录”方式配对模型 Key，确认浏览器登录成功后余额显示正确；仅 API Key 账号显示需要网页登录提示。
+- [ ] JarvisAI 当天已签到时不提交；执行一次自动签到并核对到账金额和重复调用状态；次日确认每日调度。
 
 ## 更新说明
+
+### 0.15.2 · 2026-12-14
+
+- JarvisAI 网页登录通过 CDP 被动读取本站登录响应，不执行页面脚本；账号可配对 Codex（GPT）模型 API Key，并读取 USD 余额。
+- 网页会话续期会核对账号身份；资料暂时不可读时保留已轮换的凭据，余额和签到需等身份核验成功后继续。操作期间换了账号会停止本次操作。
+- 签到先核对账号和站点日期，最多提交一次并读取结果确认。未确认的当日提交会保留标记，不报告成功，也不会重发。
 
 ### 0.15.0 · 2026-12-13
 

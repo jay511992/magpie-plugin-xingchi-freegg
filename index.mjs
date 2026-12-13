@@ -26,7 +26,7 @@ import { readFile, writeFile } from "node:fs/promises"
 import { dirname, join as joinPath } from "node:path"
 import { fileURLToPath } from "node:url"
 
-import { openBrowserSession, captureFreeggSession, startFreeggGithubOAuth } from "./browser.mjs"
+import { openBrowserSession, captureFreeggSession, captureJarvisAISession, startFreeggGithubOAuth } from "./browser.mjs"
 import { countResponsesModelTurns, countUserInputs, isPersonalUserInput, packResponsesHistory } from "./history.mjs"
 import { createTurnLimitCache, isTurnLimit, parseTurnFeedback, turnLimitScope } from "./turn-limits.mjs"
 import { inspectStreamTurnLimit } from "./stream-limits.mjs"
@@ -2576,9 +2576,12 @@ export const YonghePlugin = (input, options = {}) =>
 export const FreeggPlugin = (input, options = {}) =>
   createFreeggPlugin(input, options, { browserLogin: freeggBrowserLogin })
 
-// JarvisAI 仅使用 Codex 分组的模型 API Key，不接入网页登录、余额或签到。
+// JarvisAI 保留独立模型 Key 入口，并可用真实浏览器登录接入余额与签到。
 export const JarvisAIPlugin = (input, options = {}) =>
-  createJarvisAIPlugin(input, options)
+  createJarvisAIPlugin(input, options, {
+    browserLogin: openBrowserSession,
+    captureLogin: captureJarvisAISession,
+  })
 
 // 星驰供应商；旧版合并供应商保存的带 metadata.site 账号仍按原站点路由，
 // 这些账号的凭据写回 xingchi，不迁移、不丢失。
