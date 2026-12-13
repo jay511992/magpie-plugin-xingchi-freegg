@@ -25,12 +25,10 @@ async function runtime() {
   } catch {}
 }
 
-test('Magpie loads all nine providers and persists FreeGG and OpenMinds through login, models, claims and restart', { timeout: 60000 }, async t => {
-  const executable = await runtime();
-  if (!executable) return t.skip('Set MAGPIE_HOST and MAGPIE_BUN to run the installed Magpie host');
+async function hostFixture(t, executable) {
   const output = process.env.MAGPIE_TEST_OUTPUT ?? tmpdir();
   await mkdir(output, { recursive: true });
-  const directory = await mkdtemp(join(output, 'magpie-nine-provider-'));
+  const directory = await mkdtemp(join(output, 'magpie-ten-provider-'));
   const authPath = join(directory, 'fixture-accounts.json');
   const pluginPath = process.env.MAGPIE_PLUGIN_UNDER_TEST ?? fileURLToPath(new URL('../', import.meta.url));
   const preload = fileURLToPath(new URL('./fixtures/route-fetch.mjs', import.meta.url));
@@ -41,9 +39,7 @@ test('Magpie loads all nine providers and persists FreeGG and OpenMinds through 
   const nextRefresh = 'fixture-next-refresh-' + 'f'.repeat(24);
   const claimed = new Set([2]);
   const traffic = [];
-  let claimPosts = 0;
-  let refreshPosts = 0;
-  let expired = false;
+  const state = { claimPosts: 0, refreshPosts: 0, expired: false };
   const server = createServer(async (request, response) => {
     try {
       const chunks = [];
@@ -62,7 +58,7 @@ test('Magpie loads all nine providers and persists FreeGG and OpenMinds through 
       const panel = data => json({ code: 0, data });
       if (source === 'https://openminds.one') {
         assert.equal(request.headers['x-user-ui-request'], path.startsWith('/api/v1/') ? '1' : undefined);
-        if (expired && authorization === token(1) && path.startsWith('/api/v1/')) return json({ code: 401 }, 401);
+        if (state.expired && authorization === token(1) && path.startsWith('/api/v1/')) return json({ code: 401 }, 401);
       }
       if (path === '/api/user/self') return json({ success: true, data: { id: 51, username: 'freegg-fixture', quota: 3750000 } });
       if (path === '/api/status') return json({ success: true, data: { checkin_enabled: false, quota_per_unit: 250000 } });
@@ -73,7 +69,7 @@ test('Magpie loads all nine providers and persists FreeGG and OpenMinds through 
       if (path.startsWith('/api/v1/usage/')) return panel({ today_actual_cost: 0, total_actual_cost: 0, today_requests: 0, today_tokens: 0 });
       if (path === '/api/v1/auth/refresh') {
         assert.equal(body.refresh_token, refresh);
-        refreshPosts++;
+        state.refreshPosts++;
         return panel({ access_token: renewed, refresh_token: nextRefresh, expires_in: 3600 });
       }
       if (path === '/v1/usage') return json({ balance: 20 + slot, unit: 'USD', usage: {} });
@@ -99,7 +95,7 @@ test('Magpie loads all nine providers and persists FreeGG and OpenMinds through 
       }
       if (path === '/claim/api/status') return json({ enabled: true, claimed_today: claimed.has(slot),
         claimed_amount: claimed.has(slot) ? 5 : 0, available: claimed.has(slot) ? 0 : 5, balance: 20 + slot });
-      if (path === '/claim/api/daily') { claimPosts++; claimed.add(slot); return json({ amount: 5 }); }
+      if (path === '/claim/api/daily') { state.claimPosts++; claimed.add(slot); return json({ amount: 5 }); }
       return json({ error: 'Unexpected local fixture endpoint' }, 404);
     } catch (error) {
       response.statusCode = 500;
@@ -108,7 +104,7 @@ test('Magpie loads all nine providers and persists FreeGG and OpenMinds through 
   });
   await new Promise(done => server.listen(0, '127.0.0.1', done));
   const origin = `http://127.0.0.1:${server.address().port}`;
-  const suppliers = ['xingchi', 'chatflowsai', 'omniai', 'apifuli', 'apikey-casa', 'qingxiang', 'openminds', 'freegg', 'yonghe'];
+  const suppliers = ['xingchi', 'chatflowsai', 'omniai', 'apifuli', 'apikey-casa', 'qingxiang', 'openminds', 'freegg', 'yonghe', 'jarvisai'];
   const hosts = [];
   const logs = [];
   const launch = async () => {
@@ -167,6 +163,53 @@ test('Magpie loads all nine providers and persists FreeGG and OpenMinds through 
     await writeFile(join(directory, 'traffic.json'), JSON.stringify(traffic, null, 2));
   });
 
+  return { launch, suppliers, traffic, key, token, refresh, renewed, nextRefresh, state, authPath, directory, pluginPath };
+}
+
+test('JarvisAI signs in, refreshes the catalog and streams Responses in Magpie', { timeout: 60000 }, async t => {
+  const executable = await runtime();
+  if (!executable) return t.skip('Set MAGPIE_HOST and MAGPIE_BUN to run the installed Magpie host');
+  const { launch, suppliers, traffic, key } = await hostFixture(t, executable);
+  const host = await launch();
+  const scope = { only: [], ask: ['jarvisai'] };
+  const providers = await host.rpc('providers', scope);
+  assert.deepEqual(providers.map(provider => provider.id).sort(), [...suppliers].sort());
+  const jarvis = providers.find(provider => provider.id === 'jarvisai');
+  assert.equal(jarvis.methods.length, 1);
+  assert.equal(jarvis.methods[0].type, 'api');
+  assert.match(jarvis.methods[0].label, /API Key/);
+  assert.equal(jarvis.usage, false);
+  assert.equal(jarvis.checkin, false);
+  assert.equal(traffic.length, 0);
+  const account = await host.rpc('apiKey', { provider: 'jarvisai', method: 0, inputs: { apiKey: key(1) } });
+  assert.equal(account.ok, true, account.error);
+  const rows = await host.rpc('providers', { ...scope, refresh: ['jarvisai'] });
+  const catalog = rows.find(provider => provider.id === 'jarvisai');
+  assert.equal(catalog.signedIn, true);
+  assert.equal(catalog.fellBack, false, catalog.listError);
+  assert.deepEqual(catalog.models.map(model => model.id), ['gpt-6.1-sol']);
+  const model = catalog.models[0];
+  assert.equal(model.npm, '@ai-sdk/openai');
+  assert.equal(model.url, 'https://jarvisai.to/v1');
+  const reply = await host.rpc('fetch', {
+    provider: catalog.id, account: account.account, model: model.id, npm: model.npm,
+    url: `${model.url}/responses`, method: 'POST', headers: { 'content-type': 'application/json' },
+    body: Buffer.from(JSON.stringify({ model: model.apiId, input: 'local JarvisAI smoke', stream: true })).toString('base64'),
+  });
+  assert.equal(reply.status, 200);
+  assert.match(reply.text, /host-stream-ok/);
+  assert.match(reply.text, /response.completed/);
+  assert.ok(traffic.every(request => request.source === 'https://jarvisai.to'));
+  assert.deepEqual(traffic.map(({ method, path }) => `${method} ${path}`), [
+    'GET /v1/models', 'GET /v1/models', 'POST /v1/responses',
+  ]);
+});
+
+test('Magpie loads all ten providers and persists API accounts through models, claims and restart', { timeout: 60000 }, async t => {
+  const executable = await runtime();
+  if (!executable) return t.skip('Set MAGPIE_HOST and MAGPIE_BUN to run the installed Magpie host');
+  const { launch, suppliers, traffic, key, token, refresh, renewed, nextRefresh, state, authPath, directory, pluginPath } =
+    await hostFixture(t, executable);
   const host = await launch();
   const providers = await host.rpc('providers');
   assert.deepEqual(providers.map(provider => provider.id).sort(), [...suppliers].sort());
@@ -248,13 +291,13 @@ test('Magpie loads all nine providers and persists FreeGG and OpenMinds through 
   assert.equal(first.outcome, 'claimed');
   assert.equal(first.credit, 5);
   assert.equal((await host.rpc('checkin', { provider: 'openminds', account: accounts[0] })).outcome, 'done');
-  assert.equal(claimPosts, 1);
+  assert.equal(state.claimPosts, 1);
   await host.stop();
   const saved = JSON.parse(await readFile(authPath, 'utf8'));
   assert.equal(saved[accounts[0]].key, key(1));
   assert.equal(saved[accounts[1]].metadata.accessToken, token(2));
   assert.equal(saved[freeggAccount.account].panelToken, token('freegg'));
-  expired = true;
+  state.expired = true;
   const restarted = await launch();
   assert.equal((await restarted.rpc('checkin', { provider: 'openminds', account: accounts[0] })).outcome, 'done');
   await restarted.stop();
@@ -263,12 +306,13 @@ test('Magpie loads all nine providers and persists FreeGG and OpenMinds through 
   assert.equal(restored[accounts[0]].metadata.accessToken, renewed);
   assert.equal(restored[accounts[0]].metadata.refreshToken, nextRefresh);
   assert.equal(restored[accounts[1]].metadata.accessToken, token(2));
+  const { refreshPosts, claimPosts } = state;
   assert.equal(refreshPosts, 1);
   assert.equal(claimPosts, 1);
   await writeFile(join(directory, 'result.json'), JSON.stringify({
     passed: true, plugin: pluginPath, host: executable.host, bun: executable.bun,
     providers: suppliers, claimPosts, refreshPosts,
-    verified: ['nine provider registration', 'ChatflowsAI tools and incomplete SSE with obsolete buffering enabled',
+    verified: ['ten provider registration', 'ChatflowsAI tools and incomplete SSE with obsolete buffering enabled',
       'ChatflowsAI cyber_policy survives host RPC without retry instructions or repeated upstream requests',
       'FreeGG wallet and model key', 'OpenMinds legacy API accounts',
       'live model catalog', 'Responses tools and SSE', 'isolated accounts', 'claim once', 'restart and refresh persistence'],

@@ -1,7 +1,7 @@
 {
   "name": "magpie-plugin-xingchi-freegg",
-  "version": "0.14.3",
-  "description": "公益站管理：Xingchi 多站点 + FreeGG + 雍和AI 九个独立供应商的 Magpie 插件",
+  "version": "0.15.0",
+  "description": "公益站管理：Xingchi 多站点、FreeGG、雍和AI 与 JarvisAI 共十个独立供应商的 Magpie 插件",
   "type": "module",
   "main": "./index.mjs",
   "scripts": {
@@ -12,6 +12,8 @@
     "index.mjs",
     "ua.mjs",
     "freegg.mjs",
+    "jarvisai.mjs",
+    "cyber-policy.mjs",
     "browser.mjs",
     "sites.mjs",
     "history.mjs",
@@ -39,6 +41,7 @@
     "openminds",
     "freegg",
     "yonghe",
+    "jarvisai",
     "公益站管理",
     "provider",
     "checkin",
@@ -57,8 +60,8 @@
     "icon": "https://raw.githubusercontent.com/jay511992/magpie-plugin-xingchi-freegg/main/icon.svg",
     "name": "公益站管理",
     "summary": {
-      "en": "Nine providers in one plugin: Xingchi, ChatflowsAI, OmniAI, Apifuli, Apikey Casa, Qingxiang, OpenMinds, FreeGG, and Yonghe AI.",
-      "zh": "星驰、ChatflowsAI、OmniAI、Apifuli、Apikey Casa、轻享AI、OpenMinds、FreeGG、雍和AI 九个独立供应商；雍和AI 支持余额、模型目录与签到。"
+      "en": "Ten providers in one plugin: Xingchi, ChatflowsAI, OmniAI, Apifuli, Apikey Casa, Qingxiang, OpenMinds, FreeGG, Yonghe AI, and JarvisAI.",
+      "zh": "星驰、ChatflowsAI、OmniAI、Apifuli、Apikey Casa、轻享AI、OpenMinds、FreeGG、雍和AI、JarvisAI 十个独立供应商；雍和AI 支持余额、模型目录与签到。"
     },
     "maxConcurrency": 4,
     "options": {

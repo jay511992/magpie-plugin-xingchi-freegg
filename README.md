@@ -1,6 +1,6 @@
 # 公益站管理
 
-Magpie 插件「公益站管理」（`magpie-plugin-xingchi-freegg`）：用一个插件管理九个公益站点供应商。基于 `magpie-plugin-xingchi@0.11.0`，保留原有七个供应商及其多账号、浏览器登录、模型分组、余额、签到和协议处理，并支持 FreeGG 与雍和AI。
+Magpie 插件「公益站管理」（`magpie-plugin-xingchi-freegg`）：用一个插件管理十个公益站点供应商。基于 `magpie-plugin-xingchi@0.11.0`，保留原有七个供应商及其多账号、浏览器登录、模型分组、余额、签到和协议处理，并支持 FreeGG、雍和AI 与 JarvisAI。
 
 ## 安装
 
@@ -9,6 +9,7 @@ magpie plugin add github:jay511992/magpie-plugin-xingchi-freegg
 magpie plugin login freegg
 magpie plugin login openminds
 magpie plugin login yonghe
+magpie plugin login jarvisai
 ```
 
 已有 Xingchi 或 OpenMinds 插件时，先用 `magpie plugin list` 查看安装状态，再选择由本插件服务的供应商，例如：
@@ -20,7 +21,7 @@ magpie plugin use magpie-plugin-xingchi-freegg xingchi
 
 对其余需要切换的供应商执行相同命令。供应商 ID 保持不变，既有账号继续使用；旧插件可保留作为回滚项。需要切回时，用同一命令指定旧插件名称。
 
-## 九个供应商分别保存账号
+## 十个供应商分别保存账号
 
 | 供应商 ID | 站点 | 登录方式与签到 |
 | --- | --- | --- |
@@ -33,8 +34,9 @@ magpie plugin use magpie-plugin-xingchi-freegg xingchi
 | `openminds` | [OpenMinds](https://openminds.one) | 浏览器、API Key、网页令牌；新增每日领取 |
 | `freegg` | [FreeGG](https://freegg.app) | 长期只读令牌查询余额；独立模型 API Key |
 | `yonghe` | [雍和AI](https://a.12300.top/dashboard) | 浏览器、API Key、网页令牌；站点签到组件接口 |
+| `jarvisai` | [JarvisAI](https://jarvisai.to) | Codex（GPT）分组的模型 API Key；余额与签到暂未接入 |
 
-登录命令为 `magpie plugin login <供应商 ID>`。模型前缀也是对应 ID，例如 `openminds/…`、`yonghe/…`。原七站和雍和AI 以邮箱区分同站多账号；早期保存在 `xingchi` 下、带有站点元数据的账号仍按原站点路由。
+登录命令为 `magpie plugin login <供应商 ID>`。模型前缀也是对应 ID，例如 `openminds/…`、`yonghe/…`、`jarvisai/…`。原七站和雍和AI 以邮箱区分同站多账号；早期保存在 `xingchi` 下、带有站点元数据的账号仍按原站点路由。
 
 原七站和雍和AI 的浏览器登录会打开独立 Chrome/Edge 窗口，使用临时 profile。登录后插件读取网页会话和可用模型 Key；登录过程可能创建缺少的分组 Key，或为插件创建的未分组 Key 补上分组。仅刷新模型目录不会创建 Key。
 
@@ -49,6 +51,18 @@ magpie plugin use magpie-plugin-xingchi-freegg xingchi
 GitHub 登录账号会自动带上模型：插件用面板会话读取你已有的令牌（只读，不创建、不修改），选用一个启用且未过期的 Key 拉取模型目录，并把该 Key 保存到账号；目录随账号刷新。模型账号需要查余额时，再添加只读令牌账号。GitHub 登录账号的每日补贴由站点在会话续期时自动发放，插件不提交领取请求。
 
 模型请求只能发往配置的同源模型路径；跨域或面板路径会被拒绝，不自动跟随重定向。
+
+## JarvisAI：仅接入模型 API
+
+```sh
+magpie plugin login jarvisai
+```
+
+在 JarvisAI 控制台创建 API Key 时选择 **Codex（GPT）** 分组，然后在 Magpie 中选择“JarvisAI API Key”并粘贴。插件验证 Key 后读取 `/v1/models`，目录以该 Key 实际可用的模型为准；[官方教程](https://jarvisai.to/guide/)列出的模型包括 `gpt-6.1-sol`、`gpt-6.3-astra` 和上一代 `gpt-6-astra`。新账号初始余额为 0，站点建议先到[签到页](https://jarvisai.to/perks/)手动领取；本插件暂不自动签到。
+
+模型调用固定使用 `https://jarvisai.to/v1/responses`，只支持流式 Responses 请求；不会改用 Chat Completions，也不会自动重试。请求会保留 ua-switcher 已注入的身份头；缺少时才按插件 `userAgent` 选项补齐。该供应商目前只接入 API Key、模型目录和模型调用，网页登录、余额与签到暂未接入。官网说明服务会话上限为 27 万 tokens，并建议在约 25 万时 compact；这是站点会话限制，不代表模型固有上下文窗口。当前插件暴露 low、medium、high、xhigh 推理档；官网的 `gpt-6.3-astra` persistent 档需要 Codex CLI 0.177.0 或更新版本，暂未在插件中开放。
+
+使用前也请留意 JarvisAI 的隐私说明：站点会记录发送给模型的内容，并用于额度结算、处理故障、识别刷量以及研究和改进模型。不要在提示词中粘贴密码或密钥。
 
 ## 雍和AI：独立账号、模型目录与每日签到
 
@@ -96,7 +110,7 @@ copy(JSON.stringify({
 - 原七站保留 Responses 协议改写、模型分组与倍率、实时目录和工具能力探测。目录刷新可能发出小型模型探测请求，消耗以站点计费为准。
 - Xingchi 等启用对话限制的站点保留动态轮次学习、原文历史封装和高预算下的追加式冻结。Apifuli、Apikey Casa、轻享AI、OpenMinds、雍和AI 不启用轮次学习与历史封装。
 - ChatflowsAI 保留每会话滚动一小时 100 次用户输入限制；回复按流式增量转发，不等待整段回复结束。
-- 原七站与雍和AI 的模型规格和推理选项沿用基底；雍和AI 不发送工具能力探测请求，也暂不向 Magpie 声明模型支持工具调用。FreeGG 仅使用实时目录，通用规格为 `128000` 上下文、`32768` 输出。实际能力与额度以上游为准。
+- 原七站与雍和AI 的模型规格和推理选项沿用基底；雍和AI 不发送工具能力探测请求，也暂不向 Magpie 声明模型支持工具调用。FreeGG 仅使用实时目录，通用规格为 `128000` 上下文、`32768` 输出。JarvisAI 仅读取实时模型目录，按站点文档设置 27 万 tokens 的会话上限；实际能力与额度以上游为准。
 
 ```sh
 magpie plugin options magpie-plugin-xingchi-freegg '{"historyPacking":true,"preserveMax":true,"codexAutoHandoff":false,"codexAutoOpen":true}'
@@ -129,11 +143,11 @@ Windows 打包脚本生成 npm TGZ、ZIP 和可安装目录，位置记录在 `d
 
 宿主测试自动发现本机 Magpie 的 Bun 和插件宿主，也可设置 `MAGPIE_BUN`、`MAGPIE_HOST`。它使用独立临时账号文件，网络仅连接本地 HTTP fixture；未安装宿主时该项会跳过。设置 `MAGPIE_PLUGIN_UNDER_TEST` 可检查解压后的打包目录或实际安装目录。测试记录放在系统临时目录，或 `MAGPIE_TEST_OUTPUT` 指定的目录。
 
-本地测试用例包含九个供应商注册、FreeGG 余额与模型 Key 分离、OpenMinds 旧账号/续期、异号续期拒绝、重定向领取保护、单次领取、模型工具调用与 SSE，以及宿主重启后的凭据保存。ChatflowsAI 用例包含增量文本与工具事件、旧缓冲选项、旧账号路由、未带结束事件的 SSE 原样转发和 cyber_policy 终止。雍和AI 用例包含站点隔离、面板请求头、签到字段、已签到时不再提交、领取结果不明、余额刷新不签到、无主动模型探测及 cyber_policy 终止。真实站点登录、真实模型调用、领取到账和次日调度仍需按下列清单验收。
+本地测试用例包含十个供应商注册、JarvisAI API Key 与流式 Responses、FreeGG 余额与模型 Key 分离、OpenMinds 旧账号/续期、异号续期拒绝、重定向领取保护、单次领取、模型工具调用与 SSE，以及宿主重启后的凭据保存。ChatflowsAI 用例包含增量文本与工具事件、旧缓冲选项、旧账号路由、未带结束事件的 SSE 原样转发和 cyber_policy 终止。雍和AI 用例包含站点隔离、面板请求头、签到字段、已签到时不再提交、领取结果不明、余额刷新不签到、无主动模型探测及 cyber_policy 终止。真实站点登录、真实模型调用、领取到账和次日调度仍需按下列清单验收。
 
 ### 真实环境验收清单
 
-- [ ] Magpie 插件页显示本插件，九个供应商均可见；各供应商的服务来源选择本插件。
+- [ ] Magpie 插件页显示本插件，十个供应商均可见；各供应商的服务来源选择本插件。
 - [ ] 原七站既有账号仍能读取对应站点余额和模型，不出现重复供应商或跨站账号覆盖。
 - [ ] ChatflowsAI 长回复逐步显示，工具调用可正常续发；旧配置中的 `bufferChatflowsStream: true` 不会恢复整段等待。
 - [ ] FreeGG 只读令牌显示正确余额；单独添加模型 Key 后能读取目录并完成一次模型请求。
@@ -142,8 +156,14 @@ Windows 打包脚本生成 npm TGZ、ZIP 和可安装目录，位置记录在 `d
 - [ ] 网页会话过期后续期仍属于同一账号，模型 Key 保持正确；保持 Magpie 运行，核对次日调度。
 - [ ] 雍和AI 账号独立显示余额和签到状态；刷新模型目录不产生模型生成请求，余额刷新不提交签到。
 - [ ] 用户允许实际领取后，核对雍和AI 签到到账与当天再次签到的已领取状态；开启每日签到后核对次日调度。
+- [ ] JarvisAI 用 Codex（GPT）分组的 Key 刷新目录，确认可见模型与 `/v1/models` 返回一致，并完成一次流式 Responses 调用。
 
 ## 更新说明
+
+### 0.15.0 · 2026-12-13
+
+- 新增 JarvisAI 独立供应商，支持 Codex（GPT）分组 API Key、实时模型目录与流式 Responses；余额、签到和网页登录暂未接入。
+- 模型请求固定走同源 `https://jarvisai.to/v1/responses`，不转发到其他站点，也不自动重试；文档补充站点会话限制和内容记录说明。
 
 ### 0.14.3 · 2026-12-10
 
