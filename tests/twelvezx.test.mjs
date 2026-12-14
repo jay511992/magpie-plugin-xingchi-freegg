@@ -132,15 +132,17 @@ test('12ZX is an independent check-in-only Magpie provider', async () => {
   assert.equal(plugin.auth.loader, undefined);
 });
 
-test('12ZX website login waits for the normal browser login and validates check-in access', async () => {
+test('12ZX website login verifies identity even when the check-in endpoint is unavailable', async () => {
   const f = fixture();
   let browserArgs;
   let captureArgs;
+  let closed = 0;
   const plugin = await createTwelveZXPlugin({}, {}, {
-    fetchImpl: f.fetchImpl,
+    fetchImpl: request => new URL(request.url).pathname === '/api/user/checkin'
+      ? json({ success: false }, 503) : f.fetchImpl(request),
     async browserLogin(...args) {
       browserArgs = args;
-      return { port: 9222, close: async () => {} };
+      return { port: 9222, close: async () => { closed++; } };
     },
     async captureLogin(...args) {
       captureArgs = args;
@@ -166,11 +168,115 @@ test('12ZX website login waits for the normal browser login and validates check-
   assert.equal(result.refresh, REFRESH);
   assert.equal(result.accountId, '77');
   assert.equal(result.metadata.externalId, '77');
+  assert.equal(closed, 1);
   assert.deepEqual(f.state.requests.map(request => `${request.method} ${request.path}`), [
     'GET /api/user/self',
-    'GET /api/user/checkin',
   ]);
   assert.equal(f.state.requests.every(request => request.headers.authorization === `Bearer ${ACCESS}`), true);
+});
+
+async function loginFixture({ capture, fetchImpl, onOpen } = {}) {
+  const f = fixture();
+  const state = { opened: 0, closed: 0, requests: f.state.requests };
+  const plugin = await createTwelveZXPlugin({}, {}, {
+    fetchImpl: fetchImpl ?? f.fetchImpl,
+    async browserLogin() {
+      state.opened++;
+      onOpen?.();
+      return { port: 9222, async close() { state.closed++; } };
+    },
+    async captureLogin(_session, { signal }) {
+      state.captureSignal = signal;
+      return capture ? capture(signal) : { accessToken: ACCESS, refreshToken: REFRESH };
+    },
+  });
+  return { state, authorize: plugin.auth.methods[0].authorize };
+}
+
+test('12ZX skips opening the login window on pre-cancel and closes a late window on mid-launch cancel', async () => {
+  const controller = new AbortController();
+  const { state, authorize } = await loginFixture({ onOpen: () => controller.abort() });
+  assert.equal((await authorize(undefined, { signal: AbortSignal.abort() })).type, 'failed');
+  assert.equal(state.opened, 0);
+  assert.equal((await authorize(undefined, { signal: controller.signal })).type, 'failed');
+  assert.equal(state.opened, 1);
+  assert.equal(state.closed, 1);
+  assert.equal(state.captureSignal, undefined);
+});
+
+test('12ZX closes a timed-out window without a host callback and preserves the timeout for a late callback', async () => {
+  const { state, authorize } = await loginFixture({ capture: async () => { throw new Error('登录超时'); } });
+  const started = await authorize();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(state.closed, 1);
+  const result = await started.callback();
+  assert.equal(result.type, 'failed');
+  assert.match(result.error, /登录超时/);
+  assert.equal(state.closed, 1);
+  assert.equal(state.requests.length, 0);
+});
+
+test('12ZX closes a completed window before callback and rejects a pre-cancelled callback', async () => {
+  const { state, authorize } = await loginFixture();
+  const started = await authorize();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(state.closed, 1);
+  const result = await started.callback(undefined, { signal: AbortSignal.abort() });
+  assert.equal(result.type, 'failed');
+  assert.equal(state.requests.length, 0);
+  assert.equal(state.closed, 1);
+});
+
+for (const step of ['authorize', 'callback']) {
+  test(`12ZX stops pending login on ${step} cancellation and discards late results`, async () => {
+    const controller = new AbortController();
+    const callback = new AbortController();
+    let complete;
+    const { state, authorize } = await loginFixture({
+      capture: () => new Promise(resolve => { complete = resolve; }),
+    });
+    const started = await authorize(undefined, { signal: controller.signal });
+    const finish = () => started.callback(undefined, { signal: callback.signal });
+    const pending = step === 'callback' ? finish() : null;
+    (step === 'callback' ? callback : controller).abort();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(state.closed, 1);
+    assert.equal(state.captureSignal.aborted, true);
+    complete({ accessToken: ACCESS, refreshToken: REFRESH });
+    const result = await (pending ?? finish());
+    assert.equal(result.type, 'failed');
+    assert.equal(state.requests.length, 0);
+    assert.equal(state.closed, 1);
+  });
+}
+
+test('12ZX propagates callback cancellation to profile checks and rejects a late success', async () => {
+  const callback = new AbortController();
+  let requestSignal;
+  const { authorize, state } = await loginFixture({
+    async fetchImpl(request) {
+      requestSignal = request.signal;
+      callback.abort();
+      return json({ success: true, data: { id: 77 } });
+    },
+  });
+  const started = await authorize();
+  const result = await started.callback(undefined, { signal: callback.signal });
+  assert.equal(requestSignal.aborted, true);
+  assert.equal(result.type, 'failed');
+  assert.equal(state.closed, 1);
+});
+
+test('12ZX refuses a browser identity that differs from the account profile', async () => {
+  const { state, authorize } = await loginFixture({
+    capture: () => ({ accessToken: ACCESS, refreshToken: REFRESH, user: { id: 88 } }),
+  });
+  const started = await authorize();
+  const result = await started.callback();
+  assert.equal(result.type, 'failed');
+  assert.match(result.error, /其他账号/);
+  assert.deepEqual(state.requests.map(request => request.path), ['/api/user/self']);
+  assert.equal(state.closed, 1);
 });
 
 test('12ZX already-checked accounts never submit another check-in', async () => {

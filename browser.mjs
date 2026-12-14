@@ -301,59 +301,99 @@ function twelveZXRefreshCookie(headers) {
   return '';
 }
 
-// Capture the normal site login/refresh response through CDP Network events.
-// Cloudflare and the site perform the login; this listener does not evaluate
-// page JavaScript, inspect storage, or submit credentials itself.
+// Observe the normal login response and the site's access_token storage entry.
+// Dedicated CDP storage/cookie reads survive the immediate post-login redirect;
+// this flow never evaluates page JavaScript or submits login/refresh requests.
 export async function captureTwelveZXSession(
   session,
   {
     origin = 'https://api.12zx.net',
     timeoutMs = 5 * 60 * 1000,
+    pollMs = 500,
+    signal,
     WebSocketImpl = globalThis.WebSocket,
     cdpTargetImpl = cdpTarget,
   } = {},
 ) {
+  signal?.throwIfAborted();
   const port = Number(session?.port);
   if (!Number.isFinite(port) || port <= 0) throw new Error('12ZX 登录会话缺少调试端口');
   const siteOrigin = new URL(origin).origin;
   const deadline = Date.now() + timeoutMs;
   let target = null;
   while (Date.now() < deadline && session?.isActive?.() !== false) {
+    signal?.throwIfAborted();
     target = await cdpTargetImpl(port, `${siteOrigin}/`);
     if (target?.webSocketDebuggerUrl) break;
     await new Promise(resolve => setTimeout(resolve, Math.min(500, Math.max(1, deadline - Date.now()))));
   }
+  signal?.throwIfAborted();
   if (!target?.webSocketDebuggerUrl) throw new Error('12ZX 登录页未就绪或已关闭');
 
   return new Promise((resolve, reject) => {
     let ws;
     let settled = false;
     let nextId = 1;
-    let enableId = 0;
+    const enableIds = new Map();
     let enableTimer;
+    let pollTimer;
+    let storageAvailable = false;
     let bundle = null;
-    let refreshToken = '';
+    let bundleRequestId = '';
     const requests = new Map();
     const extraCookies = new Map();
     const pendingCommands = new Map();
     const inFlight = new Set();
     let cookieLookup = 0;
-    const timer = setTimeout(() => finish(new Error('12ZX 网页登录超时，请重新发起登录')), Math.max(1, deadline - Date.now()));
+    let storageLookup = 0;
+    const timer = setTimeout(() => finish(new Error(bundle
+      ? '12ZX 已读取网页登录令牌，但未能读取会话 Cookie，请重新发起登录'
+      : '12ZX 未读取到网页登录令牌，登录等待已超时，请重新发起登录')),
+    Math.max(1, deadline - Date.now()));
 
     function finish(error, value) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       clearTimeout(enableTimer);
+      clearTimeout(pollTimer);
+      signal?.removeEventListener('abort', abort);
       try { ws?.close(); } catch {}
       if (error) reject(error);
       else resolve(value);
     }
 
-    function completeIfReady() {
-      if (bundle && refreshToken) {
-        finish(null, { ...bundle, refreshToken });
+    function abort() {
+      finish(signal.reason instanceof Error ? signal.reason : new DOMException('12ZX 登录已取消', 'AbortError'));
+    }
+
+    function requestCookies() {
+      if (settled || !bundle || cookieLookup) return;
+      cookieLookup = nextId++;
+      ws.send(JSON.stringify({
+        id: cookieLookup,
+        method: 'Network.getCookies',
+        params: { urls: [`${siteOrigin}/api/user/auth/refresh`] },
+      }));
+    }
+
+    function poll() {
+      if (settled) return;
+      if (session?.isActive?.() === false) {
+        finish(new Error('12ZX 登录浏览器已关闭，未完成账号确认'));
+        return;
       }
+      if (bundle) {
+        requestCookies();
+      } else if (storageAvailable && !storageLookup) {
+        storageLookup = nextId++;
+        ws.send(JSON.stringify({
+          id: storageLookup,
+          method: 'DOMStorage.getDOMStorageItems',
+          params: { storageId: { securityOrigin: siteOrigin, isLocalStorage: true } },
+        }));
+      }
+      pollTimer = setTimeout(poll, Math.max(10, pollMs));
     }
 
     try {
@@ -362,10 +402,19 @@ export async function captureTwelveZXSession(
       finish(error);
       return;
     }
+    signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) {
+      abort();
+      return;
+    }
     ws.onopen = () => {
-      enableId = nextId++;
+      const networkEnableId = nextId++;
+      const storageEnableId = nextId++;
+      enableIds.set(networkEnableId, 'Network.enable');
+      enableIds.set(storageEnableId, 'DOMStorage.enable');
       enableTimer = setTimeout(() => finish(new Error('无法监听 12ZX 网页登录响应')), 5000);
-      ws.send(JSON.stringify({ id: enableId, method: 'Network.enable', params: {} }));
+      ws.send(JSON.stringify({ id: networkEnableId, method: 'Network.enable', params: {} }));
+      ws.send(JSON.stringify({ id: storageEnableId, method: 'DOMStorage.enable', params: {} }));
     };
     ws.onerror = () => finish(new Error('12ZX 网页登录监听连接失败'));
     ws.onclose = () => {
@@ -375,21 +424,36 @@ export async function captureTwelveZXSession(
       let message;
       try { message = JSON.parse(String(event.data)); } catch { return; }
 
-      if (message.id === enableId) {
-        clearTimeout(enableTimer);
-        if (message.error) finish(new Error('无法监听 12ZX 网页登录响应'));
+      if (enableIds.has(message.id)) {
+        const method = enableIds.get(message.id);
+        enableIds.delete(message.id);
+        if (message.error && method === 'Network.enable') {
+          finish(new Error('无法监听 12ZX 网页登录响应'));
+          return;
+        }
+        if (method === 'DOMStorage.enable' && !message.error) storageAvailable = true;
+        if (enableIds.size === 0) {
+          clearTimeout(enableTimer);
+          poll();
+        }
         return;
       }
       if (cookieLookup && message.id === cookieLookup) {
         cookieLookup = 0;
-        if (message.error) {
-          finish(new Error('12ZX 登录成功，但未能读取会话 Cookie，请重新发起登录'));
-          return;
-        }
+        if (message.error) return;
         const cookie = message.result?.cookies?.find(entry =>
           entry.name === 'new_api_refresh' && typeof entry.value === 'string' && entry.value);
-        if (cookie) refreshToken = cookie.value;
-        completeIfReady();
+        if (cookie && bundle) finish(null, { ...bundle, refreshToken: cookie.value });
+        return;
+      }
+      if (storageLookup && message.id === storageLookup) {
+        storageLookup = 0;
+        const accessToken = message.result?.entries?.find(entry =>
+          Array.isArray(entry) && entry[0] === 'access_token' && typeof entry[1] === 'string')?.[1]?.trim();
+        if (!message.error && accessToken) {
+          bundle = { accessToken };
+          requestCookies();
+        }
         return;
       }
       if (Number.isInteger(message.id) && pendingCommands.has(message.id)) {
@@ -403,16 +467,10 @@ export async function captureTwelveZXSession(
         const found = parseTwelveZXAuthBundle(body);
         if (found) {
           bundle = found;
-          refreshToken = extraCookies.get(requestId) || requests.get(requestId)?.refreshToken || '';
-          completeIfReady();
-          if (!settled) {
-            cookieLookup = nextId++;
-            ws.send(JSON.stringify({
-              id: cookieLookup,
-              method: 'Network.getCookies',
-              params: { urls: [`${siteOrigin}/api/user/auth/refresh`] },
-            }));
-          }
+          bundleRequestId = requestId;
+          const refreshToken = extraCookies.get(requestId) || requests.get(requestId)?.refreshToken;
+          if (refreshToken) finish(null, { ...bundle, refreshToken });
+          else requestCookies();
         }
         return;
       }
@@ -434,6 +492,9 @@ export async function captureTwelveZXSession(
         const cookie = twelveZXRefreshCookie(params?.headers);
         if (cookie && params.requestId) {
           extraCookies.set(params.requestId, cookie);
+          if (bundle && params.requestId === bundleRequestId) {
+            finish(null, { ...bundle, refreshToken: cookie });
+          }
         }
         return;
       }

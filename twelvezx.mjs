@@ -380,7 +380,9 @@ export async function createTwelveZXPlugin(
     }
   }
 
-  async function websiteLogin() {
+  async function websiteLogin(_inputs, { signal: startSignal } = {}) {
+    const cancelled = { type: 'failed', error: '12ZX 网页登录已取消' };
+    if (startSignal?.aborted) return cancelled;
     if (typeof browserLogin !== 'function' || typeof captureLogin !== 'function') {
       return { type: 'failed', error: 'Magpie 未提供 12ZX 网页登录能力' };
     }
@@ -395,12 +397,29 @@ export async function createTwelveZXPlugin(
       await session?.close?.();
       return { type: 'failed', error: '12ZX 登录窗口未能启动' };
     }
+    // Magpie gives authorize and callback different signals. Either may end this window.
+    const controller = new AbortController();
+    const signal = startSignal ? AbortSignal.any([startSignal, controller.signal]) : controller.signal;
+    let closing;
+    function close() {
+      signal.removeEventListener('abort', close);
+      return closing ??= Promise.resolve().then(() => session.close());
+    }
+    if (signal.aborted) {
+      await close();
+      return cancelled;
+    }
+    signal.addEventListener('abort', close, { once: true });
     let capture;
     try {
-      capture = Promise.resolve(captureLogin(session, { origin: ORIGIN, timeoutMs: 5 * 60 * 1000 }));
+      // Clean up even when Magpie never requests the callback. Keep the original
+      // failure available to a late callback without an unhandled rejection.
+      capture = Promise.resolve(captureLogin(session, {
+        origin: ORIGIN, timeoutMs: 5 * 60 * 1000, signal,
+      })).finally(close);
       capture.catch(() => {});
     } catch (error) {
-      await session.close();
+      await close();
       return { type: 'failed', error: String(error?.message ?? '12ZX 登录监听启动失败') };
     }
     return {
@@ -408,15 +427,20 @@ export async function createTwelveZXPlugin(
       instructions: '在新打开的浏览器窗口里登录 12ZX；若网站要求 Cloudflare 或验证码，请按网页提示手动完成。成功后会保存签到会话。',
       method: 'auto',
       opened: true,
-      callback: async () => {
+      callback: async (_code, { signal: callbackSignal } = {}) => {
+        const cancel = () => controller.abort();
+        if (callbackSignal?.aborted) cancel();
+        else callbackSignal?.addEventListener('abort', cancel, { once: true });
         try {
+          if (signal.aborted) return cancelled;
           const found = await capture;
+          if (signal.aborted) return cancelled;
           if (!found?.accessToken || !found?.refreshToken) {
             return { type: 'failed', error: '12ZX 登录没有返回完整的会话，请重新登录' };
           }
-          const user = found.user ?? await readSelf(found.accessToken);
-          const checked = validateIdentity(user, String(user?.id ?? '').trim());
-          await readCheckin(found.accessToken);
+          const user = await readSelf(found.accessToken, signal);
+          if (signal.aborted) return cancelled;
+          const checked = validateIdentity(user, String(found.user?.id ?? user.id).trim());
           return {
             type: 'success',
             access: found.accessToken,
@@ -430,7 +454,8 @@ export async function createTwelveZXPlugin(
         } catch (error) {
           return { type: 'failed', error: String(error?.message ?? '12ZX 登录确认失败').slice(0, 500) };
         } finally {
-          await session.close?.();
+          callbackSignal?.removeEventListener('abort', cancel);
+          await close();
         }
       },
     };
