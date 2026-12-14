@@ -73,7 +73,7 @@ async function hostFixture(t, executable) {
           return success({ user, access_token: renewed, access_expires_at: state.accessExpires,
             session: { expires_at: now + 30 * 86400 } });
         }
-        assert.equal(request.headers.authorization, `Bearer ${renewed}`);
+        assert.ok([renewed, token(1)].includes(request.headers.authorization));
         assert.equal(request.headers.cookie, undefined);
         if (path === '/api/user/self' && request.method === 'GET') return success(user);
         if (path === '/api/user/checkin' && request.method === 'GET') {
@@ -358,6 +358,53 @@ test('12ZX registers check-in only, renews once and keeps the confirmation acros
     'GET /api/status', 'GET /api/user/checkin', 'GET /api/user/self',
     'POST /api/user/auth/refresh', 'POST /api/user/checkin',
   ]);
+});
+
+test('12ZX keeps an access-only web account for check-in while its token is active', { timeout: 60000 }, async t => {
+  const executable = await runtime();
+  if (!executable) return t.skip('Set MAGPIE_HOST and MAGPIE_BUN to run the installed Magpie host');
+  const { launch, token, state, authPath } = await hostFixture(t, executable);
+  const account = { provider: 'twelvezx', account: 'twelvezx#web' };
+  await writeFile(authPath, JSON.stringify({
+    [account.account]: {
+      type: 'oauth', accountId: '12', access: token(1), refresh: '', expires: 0,
+      metadata: { externalId: '12', identityLabel: 'twelve-fixture' },
+    },
+  }));
+  const host = await launch();
+
+  const result = await host.rpc('checkin', account);
+  assert.equal(result.outcome, 'claimed', result.message);
+  assert.match(result.message, /12000 额度单位/);
+  assert.equal((await host.rpc('checkin', account)).outcome, 'done');
+  assert.equal(state.refreshPosts, 0);
+  assert.equal(state.claimPosts, 1);
+  await host.stop();
+
+  const saved = JSON.parse(await readFile(authPath, 'utf8'))[account.account];
+  assert.equal(saved.type, 'oauth');
+  assert.equal(saved.access, token(1));
+  assert.equal(saved.refresh, '');
+  assert.equal(saved.expires, 0);
+  assert.equal(saved.metadata.externalId, '12');
+  assert.match(saved.metadata.lastCheckinDate, /^\d{4}-\d{2}-\d{2}$/);
+  assert.equal(saved.metadata.pendingCheckinDate, null);
+
+  // Re-login replaces the host metadata; an uncertain/stale site state must
+  // still not permit a second submission for this stable website account.
+  await writeFile(authPath, JSON.stringify({
+    [account.account]: {
+      type: 'oauth', accountId: '12', access: token(1), refresh: '', expires: 0,
+      metadata: { externalId: '12', identityLabel: 'twelve-fixture' },
+    },
+  }));
+  state.twelveChecked = false;
+  const restarted = await launch();
+  const stale = await restarted.rpc('checkin', account);
+  assert.equal(stale.outcome, 'failed', stale.message);
+  assert.match(stale.message, /不会再次提交/);
+  assert.equal(state.claimPosts, 1);
+  assert.equal(state.refreshPosts, 0);
 });
 
 test('Magpie loads all eleven providers and persists API accounts through models, claims and restart', { timeout: 60000 }, async t => {

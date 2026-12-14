@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import * as plugins from '../index.mjs';
 import { createTwelveZXPlugin } from '../twelvezx.mjs';
 
@@ -48,8 +51,8 @@ function fixture(options = {}) {
     state.requests.push(entry);
 
     if (url.origin !== ORIGIN) throw new Error(`unexpected origin ${url.origin}`);
-    if (request.headers.get('authorization') !== `Bearer ${ACCESS}` &&
-        request.headers.get('authorization') !== `Bearer ${RENEWED_ACCESS}` &&
+    if (request.headers.get('authorization') !== ACCESS &&
+        request.headers.get('authorization') !== RENEWED_ACCESS &&
         url.pathname !== '/api/status' && url.pathname !== '/api/user/auth/refresh') {
       return json({ success: false, message: 'unauthorized' }, 401);
     }
@@ -72,6 +75,9 @@ function fixture(options = {}) {
       return json({ success: true, data: { id: Number(state.identity), username: 'fixture-user' } });
     }
     if (url.pathname === '/api/user/checkin' && request.method === 'GET') {
+      const advanceClock = state.advanceOnCheckinGet;
+      state.advanceOnCheckinGet = undefined;
+      advanceClock?.();
       const records = state.checked || state.sameDayRecord
         ? [{ checkin_date: today(), amount_awarded: state.amountAwarded }]
         : [];
@@ -109,7 +115,7 @@ function fixture(options = {}) {
       state.latestAuth = saved;
     },
   };
-  const input = { client: { auth: authClient } };
+  const input = { directory: options.directory, client: { auth: authClient } };
   const plugin = createTwelveZXPlugin(input, {}, {
     fetchImpl,
     async browserLogin() { return { port: 9222, close: async () => {} }; },
@@ -130,6 +136,17 @@ test('12ZX is an independent check-in-only Magpie provider', async () => {
   assert.equal(plugin.auth.usage, undefined);
   assert.equal(plugin.provider.models, undefined);
   assert.equal(plugin.auth.loader, undefined);
+});
+
+test('12ZX does not proactively refresh an access-only login with unknown expiry', async () => {
+  const f = fixture({ latestAuth: {
+    type: 'oauth', access: ACCESS, refresh: '', expires: 0, accountId: '77',
+    metadata: { externalId: '77' },
+  } });
+  const plugin = await f.plugin;
+
+  assert.deepEqual(await plugin.auth.refresh(f.state.latestAuth), {});
+  assert.equal(f.state.requests.length, 0);
 });
 
 test('12ZX website login verifies identity even when the check-in endpoint is unavailable', async () => {
@@ -172,8 +189,46 @@ test('12ZX website login verifies identity even when the check-in endpoint is un
   assert.deepEqual(f.state.requests.map(request => `${request.method} ${request.path}`), [
     'GET /api/user/self',
   ]);
-  assert.equal(f.state.requests.every(request => request.headers.authorization === `Bearer ${ACCESS}`), true);
+  assert.equal(f.state.requests.every(request => request.headers.authorization === ACCESS), true);
 });
+
+test('12ZX saves an access-token-only login after confirming the website identity', async () => {
+  const { state, authorize } = await loginFixture({
+    capture: () => ({ accessToken: ACCESS }),
+  });
+  const started = await authorize();
+  const result = await started.callback();
+
+  assert.equal(result.type, 'success');
+  assert.equal(result.access, ACCESS);
+  assert.equal(result.refresh, '');
+  assert.equal(result.expires, 0, 'an opaque site token has no invented expiry');
+  assert.equal(result.accountId, '77');
+  assert.deepEqual(state.requests.map(request => request.path), ['/api/user/self']);
+  assert.equal(state.closed, 1);
+});
+
+for (const expired of [false, true]) {
+  test(`12ZX ${expired ? 'rejects an expired' : 'preserves a known expiry for an'} access-only JWT`, async () => {
+    const expiresAt = Math.floor(Date.now() / 1000) + (expired ? -60 : 3600);
+    const token = `fixture.${Buffer.from(JSON.stringify({ exp: expiresAt })).toString('base64url')}.signature`;
+    const { state, authorize } = await loginFixture({
+      capture: () => ({ accessToken: token }),
+      async fetchImpl(request) {
+        assert.equal(new URL(request.url).pathname, '/api/user/self');
+        assert.equal(request.headers.get('authorization'), token);
+        return json({ success: true, data: { id: 77 } });
+      },
+    });
+    const started = await authorize();
+    const result = await started.callback();
+
+    assert.equal(result.type, expired ? 'failed' : 'success');
+    if (expired) assert.match(result.error, /令牌已过期/);
+    else assert.equal(result.expires, expiresAt * 1000);
+    assert.equal(state.closed, 1);
+  });
+}
 
 async function loginFixture({ capture, fetchImpl, onOpen } = {}) {
   const f = fixture();
@@ -289,6 +344,95 @@ test('12ZX already-checked accounts never submit another check-in', async () => 
   assert.equal(f.state.requests.filter(request => request.path === '/api/user/checkin').length, 1);
 });
 
+test('12ZX remembers a website-confirmed check-in after signing into the same account again', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'magpie-12zx-confirmed-'));
+  const first = fixture({ directory, checked: true });
+  const plugin = await first.plugin;
+  assert.equal((await plugin.auth.checkin(async () => first.auth)).outcome, 'done');
+  assert.equal(first.state.posts, 0);
+
+  const relogin = fixture({ directory, checked: false });
+  const restarted = await relogin.plugin;
+  const result = await restarted.auth.checkin(async () => relogin.auth);
+  assert.equal(result.outcome, 'failed');
+  assert.match(result.message, /不会再次提交/);
+  assert.equal(relogin.state.posts, 0);
+});
+
+test('12ZX checks in with a valid access-only login while its token is active', async () => {
+  const f = fixture({
+    latestAuth: {
+      type: 'oauth',
+      access: ACCESS,
+      refresh: '',
+      expires: Date.now() + 5 * 60_000,
+      accountId: '77',
+      metadata: { externalId: '77', identityLabel: 'user' },
+    },
+  });
+  const plugin = await f.plugin;
+  const result = await plugin.auth.checkin(async () => f.state.latestAuth);
+
+  assert.equal(result.outcome, 'claimed');
+  assert.equal(f.state.posts, 1);
+  assert.equal(f.state.requests.some(request => request.path === '/api/user/auth/refresh'), false);
+  assert.equal(f.state.requests.filter(request => request.path !== '/api/status')
+    .every(request => request.headers.authorization === ACCESS), true);
+});
+
+test('12ZX checks in with an opaque access-only token when its expiry is unknown', async () => {
+  const f = fixture({ latestAuth: {
+    type: 'oauth', access: ACCESS, refresh: '', expires: 0, accountId: '77',
+    metadata: { externalId: '77', identityLabel: 'user' },
+  } });
+  const plugin = await f.plugin;
+  const result = await plugin.auth.checkin(async () => f.state.latestAuth);
+
+  assert.equal(result.outcome, 'claimed');
+  assert.equal(f.state.posts, 1);
+  assert.equal(f.state.requests.some(request => request.path === '/api/user/auth/refresh'), false);
+});
+
+test('12ZX stops an access-only check-in when the site rejects its token', async () => {
+  const f = fixture({ selfStatus: 401, latestAuth: {
+    type: 'oauth', access: ACCESS, refresh: '', expires: 0, accountId: '77',
+    metadata: { externalId: '77' },
+  } });
+  const plugin = await f.plugin;
+
+  await assert.rejects(
+    plugin.auth.checkin(async () => f.state.latestAuth),
+    error => error?.signIn === 'expired' && error?.code === 'needs_login',
+  );
+  assert.equal(f.state.posts, 0);
+  assert.deepEqual(f.state.requests.map(request => request.path), ['/api/user/self']);
+});
+
+test('12ZX requires a new login when an access-only token expires', async () => {
+  const f = fixture({
+    latestAuth: {
+      type: 'oauth',
+      access: ACCESS,
+      refresh: '',
+      expires: Date.now() - 1,
+      accountId: '77',
+      metadata: { externalId: '77' },
+    },
+  });
+  const plugin = await f.plugin;
+
+  await assert.rejects(
+    plugin.auth.checkin(async () => f.state.latestAuth),
+    error => error?.signIn === 'expired' && error?.code === 'needs_login',
+  );
+  await assert.rejects(
+    plugin.auth.refresh(f.state.latestAuth),
+    error => error?.signIn === 'expired' && error?.code === 'needs_login',
+  );
+  assert.equal(f.state.posts, 0);
+  assert.equal(f.state.requests.length, 0);
+});
+
 test('12ZX respects the per-account check-in enabled flag', async () => {
   const f = fixture({ enabled: false });
   const plugin = await f.plugin;
@@ -347,7 +491,7 @@ test('12ZX submits once, confirms the reward, and saves the Beijing day', async 
     assert.equal(request.headers.originator, 'codex_cli_rs');
     assert.equal(request.headers['x-codex-window-id'], request.headers['session-id']);
   }
-  assert.equal(f.state.requests.find(request => request.method === 'POST').headers.authorization, `Bearer ${ACCESS}`);
+  assert.equal(f.state.requests.find(request => request.method === 'POST').headers.authorization, ACCESS);
 });
 
 test('12ZX keeps an uncertain submission pending and does not send it twice', async () => {
@@ -361,6 +505,57 @@ test('12ZX keeps an uncertain submission pending and does not send it twice', as
   assert.equal(second.outcome, 'failed');
   assert.equal(f.state.posts, 1);
   assert.equal(f.state.latestAuth.metadata.pendingCheckinDate, today());
+});
+
+test('12ZX keeps an uncertain submission blocked after signing into the same account again', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'magpie-12zx-checkin-'));
+  const first = fixture({ directory, postMode: 'drop' });
+  const plugin = await first.plugin;
+  assert.equal((await plugin.auth.checkin(async () => first.auth)).outcome, 'failed');
+  assert.equal(first.state.posts, 1);
+
+  // A fresh login replaces auth metadata, and a restarted host creates a new plugin.
+  const relogin = fixture({ directory });
+  const restarted = await relogin.plugin;
+  const result = await restarted.auth.checkin(async () => relogin.auth);
+  assert.equal(result.outcome, 'failed');
+  assert.match(result.message, /不会再次提交/);
+  assert.equal(relogin.state.posts, 0);
+
+  relogin.state.checked = true;
+  assert.equal((await restarted.auth.checkin(async () => relogin.auth)).outcome, 'done');
+  assert.equal(relogin.state.posts, 0);
+});
+
+test('12ZX can retry if its durable check-in record cannot be created before submission', async () => {
+  const parent = await mkdtemp(join(tmpdir(), 'magpie-12zx-unwritable-'));
+  const directory = join(parent, 'not-a-directory');
+  await writeFile(directory, 'fixture');
+  const f = fixture({ directory });
+  const plugin = await f.plugin;
+  const result = await plugin.auth.checkin(async () => f.auth);
+
+  assert.equal(result.outcome, 'failed');
+  assert.match(result.message, /无法读取.*记录|无法保存.*记录/);
+  assert.equal(f.state.posts, 0);
+  await rm(directory);
+  await mkdir(directory);
+  assert.equal((await plugin.auth.checkin(async () => f.auth)).outcome, 'claimed');
+  assert.equal(f.state.posts, 1);
+});
+
+test('12ZX reserves at most one check-in across concurrent plugin instances', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'magpie-12zx-race-'));
+  const first = fixture({ directory });
+  const second = fixture({ directory });
+  const [pluginA, pluginB] = await Promise.all([first.plugin, second.plugin]);
+  const results = await Promise.all([
+    pluginA.auth.checkin(async () => first.auth),
+    pluginB.auth.checkin(async () => second.auth),
+  ]);
+
+  assert.equal(first.state.posts + second.state.posts, 1);
+  assert.deepEqual(results.map(result => result.outcome).sort(), ['claimed', 'failed']);
 });
 
 test('12ZX does not submit across midnight while saving the pending day', async t => {
@@ -384,6 +579,18 @@ test('12ZX does not submit across midnight while saving the pending day', async 
   assert.equal(nextDay.outcome, 'claimed');
   assert.equal(f.state.posts, 1);
   assert.equal(f.state.latestAuth.metadata.lastCheckinDate, '2026-12-15');
+});
+
+test('12ZX rereads the site status if its check-in query crosses midnight', async t => {
+  let timestamp = Date.parse('2026-12-14T15:59:59Z');
+  t.mock.method(Date, 'now', () => timestamp);
+  const f = fixture({ advanceOnCheckinGet: () => { timestamp += 1000; } });
+  const plugin = await f.plugin;
+  const result = await plugin.auth.checkin(async () => f.auth);
+
+  assert.equal(result.outcome, 'failed');
+  assert.match(result.message, /读取期间发生变化/);
+  assert.equal(f.state.posts, 0);
 });
 
 test('12ZX captcha result asks for a manual website check-in', async () => {

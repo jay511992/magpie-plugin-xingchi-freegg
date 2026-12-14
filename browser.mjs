@@ -309,6 +309,7 @@ export async function captureTwelveZXSession(
   {
     origin = 'https://api.12zx.net',
     timeoutMs = 5 * 60 * 1000,
+    cookieGraceMs = 3000,
     pollMs = 500,
     signal,
     WebSocketImpl = globalThis.WebSocket,
@@ -337,6 +338,7 @@ export async function captureTwelveZXSession(
     const enableIds = new Map();
     let enableTimer;
     let pollTimer;
+    let cookieGraceTimer;
     let storageAvailable = false;
     let bundle = null;
     let bundleRequestId = '';
@@ -346,17 +348,21 @@ export async function captureTwelveZXSession(
     const inFlight = new Set();
     let cookieLookup = 0;
     let storageLookup = 0;
-    const timer = setTimeout(() => finish(new Error(bundle
-      ? '12ZX 已读取网页登录令牌，但未能读取会话 Cookie，请重新发起登录'
-      : '12ZX 未读取到网页登录令牌，登录等待已超时，请重新发起登录')),
-    Math.max(1, deadline - Date.now()));
+    const timer = setTimeout(() => {
+      if (bundle) finish(null, { ...bundle, refreshToken: '' });
+      else finish(new Error('12ZX 未读取到网页登录令牌，登录等待已超时，请重新发起登录'));
+    }, Math.max(1, deadline - Date.now()));
 
     function finish(error, value) {
       if (settled) return;
+      if (!error && signal?.aborted) {
+        error = signal.reason instanceof Error ? signal.reason : new DOMException('12ZX 登录已取消', 'AbortError');
+      }
       settled = true;
       clearTimeout(timer);
       clearTimeout(enableTimer);
       clearTimeout(pollTimer);
+      clearTimeout(cookieGraceTimer);
       signal?.removeEventListener('abort', abort);
       try { ws?.close(); } catch {}
       if (error) reject(error);
@@ -377,10 +383,18 @@ export async function captureTwelveZXSession(
       }));
     }
 
+    function waitForRefreshCookie() {
+      if (settled || !bundle || cookieGraceTimer) return;
+      cookieGraceTimer = setTimeout(() => {
+        if (bundle && !settled) finish(null, { ...bundle, refreshToken: '' });
+      }, Math.max(0, cookieGraceMs));
+    }
+
     function poll() {
       if (settled) return;
       if (session?.isActive?.() === false) {
-        finish(new Error('12ZX 登录浏览器已关闭，未完成账号确认'));
+        if (bundle) finish(null, { ...bundle, refreshToken: '' });
+        else finish(new Error('12ZX 登录浏览器已关闭，未完成账号确认'));
         return;
       }
       if (bundle) {
@@ -408,6 +422,7 @@ export async function captureTwelveZXSession(
       return;
     }
     ws.onopen = () => {
+      if (settled) return;
       const networkEnableId = nextId++;
       const storageEnableId = nextId++;
       enableIds.set(networkEnableId, 'Network.enable');
@@ -416,11 +431,17 @@ export async function captureTwelveZXSession(
       ws.send(JSON.stringify({ id: networkEnableId, method: 'Network.enable', params: {} }));
       ws.send(JSON.stringify({ id: storageEnableId, method: 'DOMStorage.enable', params: {} }));
     };
-    ws.onerror = () => finish(new Error('12ZX 网页登录监听连接失败'));
+    ws.onerror = () => {
+      if (bundle) finish(null, { ...bundle, refreshToken: '' });
+      else finish(new Error('12ZX 网页登录监听连接失败'));
+    };
     ws.onclose = () => {
-      if (!settled) finish(new Error('12ZX 登录浏览器已关闭，未捕获到完整登录响应'));
+      if (settled) return;
+      if (bundle) finish(null, { ...bundle, refreshToken: '' });
+      else finish(new Error('12ZX 登录浏览器已关闭，未捕获到完整登录响应'));
     };
     ws.onmessage = event => {
+      if (settled) return;
       let message;
       try { message = JSON.parse(String(event.data)); } catch { return; }
 
@@ -448,11 +469,14 @@ export async function captureTwelveZXSession(
       }
       if (storageLookup && message.id === storageLookup) {
         storageLookup = 0;
+        // An earlier storage read must not replace a newer login's identity or expiry.
+        if (bundle) return;
         const accessToken = message.result?.entries?.find(entry =>
           Array.isArray(entry) && entry[0] === 'access_token' && typeof entry[1] === 'string')?.[1]?.trim();
         if (!message.error && accessToken) {
           bundle = { accessToken };
           requestCookies();
+          waitForRefreshCookie();
         }
         return;
       }
@@ -470,7 +494,10 @@ export async function captureTwelveZXSession(
           bundleRequestId = requestId;
           const refreshToken = extraCookies.get(requestId) || requests.get(requestId)?.refreshToken;
           if (refreshToken) finish(null, { ...bundle, refreshToken });
-          else requestCookies();
+          else {
+            requestCookies();
+            waitForRefreshCookie();
+          }
         }
         return;
       }

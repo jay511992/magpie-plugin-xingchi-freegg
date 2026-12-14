@@ -1,5 +1,7 @@
 import { CODEX_FINGERPRINT_HEADERS, resolveBlindUserAgent } from './ua.mjs';
 import { cyberPolicyResponse } from './cyber-policy.mjs';
+import { mkdir, rm, stat, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 
 const ORIGIN = 'https://api.12zx.net';
 const REQUEST_TIMEOUT_MS = 20_000;
@@ -32,13 +34,13 @@ function jwtExpiresAt(token) {
   try {
     const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
     const expiresAt = Number(claims?.exp) * 1000;
-    return Number.isFinite(expiresAt) && expiresAt > Date.now() ? expiresAt : 0;
+    return Number.isFinite(expiresAt) && expiresAt > 0 ? expiresAt : 0;
   } catch {
     return 0;
   }
 }
 
-function accessExpiry(token, data = {}) {
+function accessExpiry(token, data = {}, fallbackTtlMs = ACCESS_TOKEN_FALLBACK_TTL_MS) {
   const explicit = Number(data?.access_expires_at);
   const explicitMs = explicit > 1e12 ? explicit : explicit * 1000;
   if (Number.isFinite(explicitMs) && explicitMs > Date.now()) return explicitMs;
@@ -46,7 +48,7 @@ function accessExpiry(token, data = {}) {
   const expiresIn = Number(data?.expires_in);
   if (Number.isFinite(expiresIn) && expiresIn > 0) return Date.now() + expiresIn * 1000;
 
-  return jwtExpiresAt(token) || Date.now() + ACCESS_TOKEN_FALLBACK_TTL_MS;
+  return jwtExpiresAt(token) || (fallbackTtlMs > 0 ? Date.now() + fallbackTtlMs : 0);
 }
 
 function validateIdentity(user, expectedId) {
@@ -79,6 +81,52 @@ export async function createTwelveZXPlugin(
   input = {}, options = {}, { fetchImpl = fetch, browserLogin, captureLogin } = {},
 ) {
   const userAgent = resolveBlindUserAgent(options?.userAgent);
+  const directory = String(input?.directory ?? input?.worktree ?? '').trim();
+  const checkinDirectory = directory ? join(directory, 'twelvezx-checkins') : '';
+  const attemptedDays = new Set();
+
+  function attemptPath(accountId, day) {
+    return join(checkinDirectory, `${encodeURIComponent(accountId)}-${day}.attempt`);
+  }
+
+  async function attemptedCheckin(accountId, day) {
+    if (!checkinDirectory) return attemptedDays.has(`${accountId}:${day}`);
+    try {
+      await stat(attemptPath(accountId, day));
+      return true;
+    } catch (error) {
+      if (error?.code === 'ENOENT') return false;
+      throw new TwelveZXError('无法读取 12ZX 签到提交记录，本次未提交');
+    }
+  }
+
+  async function reserveCheckin(accountId, day) {
+    if (!checkinDirectory) {
+      const key = `${accountId}:${day}`;
+      if (attemptedDays.has(key)) return false;
+      attemptedDays.add(key);
+      return true;
+    }
+    try {
+      await mkdir(checkinDirectory, { recursive: true });
+      // Keep the attempt separate from credentials: signing in again replaces
+      // the host account, but must not permit another uncertain submission.
+      await writeFile(attemptPath(accountId, day), '', {
+        encoding: 'utf8', flag: 'wx', mode: 0o600,
+      });
+      return true;
+    } catch (error) {
+      if (error?.code === 'EEXIST') return false;
+      throw new TwelveZXError('无法保存 12ZX 签到提交记录，本次未提交');
+    }
+  }
+
+  async function releaseCheckin(accountId, day) {
+    const key = `${accountId}:${day}`;
+    attemptedDays.delete(key);
+    if (!checkinDirectory) return;
+    await rm(attemptPath(accountId, day), { force: true }).catch(() => {});
+  }
 
   function requestHeaders({ access, cookie, referer = `${ORIGIN}/` } = {}) {
     return {
@@ -87,7 +135,7 @@ export async function createTwelveZXPlugin(
       ...CODEX_FINGERPRINT_HEADERS,
       origin: ORIGIN,
       referer,
-      ...(access ? { authorization: `Bearer ${access}` } : {}),
+      ...(access ? { authorization: access } : {}),
       ...(cookie ? { cookie } : {}),
     };
   }
@@ -156,13 +204,18 @@ export async function createTwelveZXPlugin(
   }
 
   async function readCheckin(access, signal) {
+    const requestedDay = siteDay();
     const status = await readJson('/api/user/checkin', {
       access, signal, referer: `${ORIGIN}/dashboard`,
     });
+    const responseDay = siteDay();
+    if (requestedDay !== responseDay) {
+      throw new TwelveZXError('12ZX 签到日期在读取期间发生变化，请重新读取今日状态', { code: 'day_changed' });
+    }
     if (typeof status?.enabled !== 'boolean' || typeof status?.today_checked_in !== 'boolean') {
       throw new TwelveZXError('12ZX 签到状态缺少签到标记');
     }
-    const today = siteDay();
+    const today = responseDay;
     const records = Array.isArray(status.records) ? status.records : [];
     const hasTodayRecord = records.some(record => {
       const date = String(record?.checkin_date ?? '').slice(0, 10);
@@ -236,15 +289,25 @@ export async function createTwelveZXPlugin(
       if (!expectedId || !current || identity(current) !== expectedId) {
         throw new TwelveZXError('12ZX 账号在操作期间发生变化，请重新加载供应商', { code: 'account_changed' });
       }
-      if (current.type !== 'oauth' || !current.refresh) {
+      if (current.type !== 'oauth' || (!current.access && !current.refresh)) {
         throw new TwelveZXError('12ZX 网页登录会话不存在，请重新网页登录', {
           code: 'needs_login', signIn: 'expired',
         });
       }
 
+      const expires = Number(current.expires);
+      const hasExpiry = Number.isFinite(expires) && expires > 0;
+      if (!current.refresh) {
+        if (!current.access || (hasExpiry && expires <= Date.now())) {
+          throw new TwelveZXError('12ZX 登录令牌已过期，请重新打开网页登录', {
+            code: 'needs_login', signIn: 'expired',
+          });
+        }
+      }
+
       let verifiedUser;
-      if (!current.access || !Number.isFinite(Number(current.expires)) ||
-          Number(current.expires) <= Date.now() + SESSION_SKEW_MS) {
+      if (current.refresh && (!current.access || !hasExpiry ||
+          expires <= Date.now() + SESSION_SKEW_MS)) {
         if (typeof authClient?.set !== 'function') {
           throw new TwelveZXError('Magpie 宿主不支持保存轮换后的 12ZX 会话');
         }
@@ -273,7 +336,7 @@ export async function createTwelveZXPlugin(
 
   async function checkin(getAuth, _provider, { signal } = {}) {
     const auth = await getAuth().catch(() => undefined);
-    if (auth?.type !== 'oauth' || !auth.refresh) {
+    if (auth?.type !== 'oauth' || (!auth.access && !auth.refresh)) {
       return { outcome: 'inactive', message: '请先添加 12ZX 网页登录账号' };
     }
     if (typeof input?.client?.auth?.lock !== 'function' || typeof input?.client?.auth?.set !== 'function') {
@@ -304,6 +367,10 @@ export async function createTwelveZXPlugin(
           };
         }
         if (before.checked) {
+          await reserveCheckin(checkedIdentity.externalId, today);
+          if (siteDay() !== today) {
+            return { outcome: 'failed', message: '12ZX 签到日期已变化，请重新读取今日状态' };
+          }
           if (current.metadata?.pendingCheckinDate === today || current.metadata?.lastCheckinDate !== today) {
             await persist({ lastCheckinDate: today, pendingCheckinDate: null, ...checkedIdentity });
           }
@@ -321,12 +388,31 @@ export async function createTwelveZXPlugin(
             message: '12ZX 网站尚未确认本地记录的今日签到；本次未提交，请先核对网站记录',
           };
         }
+        if (await attemptedCheckin(checkedIdentity.externalId, today)) {
+          return {
+            outcome: 'failed',
+            message: '12ZX 今天已有签到提交记录；为避免重复领取，本日不会再次提交，请先查看网站状态',
+          };
+        }
 
         if (siteDay() !== today) {
           return { outcome: 'failed', message: '12ZX 签到日期已变化，请重新读取今日状态' };
         }
-        await persist({ pendingCheckinDate: today, ...checkedIdentity });
+        if (!await reserveCheckin(checkedIdentity.externalId, today)) {
+          return { outcome: 'failed', message: '12ZX 今天已有签到提交记录；为避免重复领取，本日不会再次提交，请先查看网站状态' };
+        }
         if (siteDay() !== today) {
+          await releaseCheckin(checkedIdentity.externalId, today);
+          return { outcome: 'failed', message: '12ZX 签到日期已变化，尚未提交，请重新读取今日状态' };
+        }
+        try {
+          await persist({ pendingCheckinDate: today, ...checkedIdentity });
+        } catch (error) {
+          await releaseCheckin(checkedIdentity.externalId, today);
+          throw error;
+        }
+        if (siteDay() !== today) {
+          await releaseCheckin(checkedIdentity.externalId, today);
           return { outcome: 'failed', message: '12ZX 签到日期在保存期间发生变化，尚未提交，请重新读取今日状态' };
         }
         let submitted;
@@ -435,19 +521,23 @@ export async function createTwelveZXPlugin(
           if (signal.aborted) return cancelled;
           const found = await capture;
           if (signal.aborted) return cancelled;
-          if (!found?.accessToken || !found?.refreshToken) {
+          if (!found?.accessToken) {
             return { type: 'failed', error: '12ZX 登录没有返回完整的会话，请重新登录' };
           }
           const user = await readSelf(found.accessToken, signal);
           if (signal.aborted) return cancelled;
           const checked = validateIdentity(user, String(found.user?.id ?? user.id).trim());
+          const expires = Number.isFinite(found.expiresAt) && found.expiresAt > 0
+            ? found.expiresAt
+            : accessExpiry(found.accessToken, {}, found.refreshToken ? ACCESS_TOKEN_FALLBACK_TTL_MS : 0);
+          if (expires > 0 && expires <= Date.now()) {
+            return { type: 'failed', error: '12ZX 登录令牌已过期，请重新打开网页登录' };
+          }
           return {
             type: 'success',
             access: found.accessToken,
-            refresh: found.refreshToken,
-            expires: Number.isFinite(found.expiresAt) && found.expiresAt > Date.now()
-              ? found.expiresAt
-              : accessExpiry(found.accessToken),
+            refresh: found.refreshToken ?? '',
+            expires,
             accountId: checked.externalId,
             metadata: checked,
           };
@@ -483,7 +573,13 @@ export async function createTwelveZXPlugin(
       }] : [],
       checkin,
       async refresh(auth) {
-        if (auth?.type !== 'oauth' || !auth.refresh) return {};
+        if (auth?.type !== 'oauth') return {};
+        if (!auth.refresh) {
+          if (auth.access && (!Number(auth.expires) || Number(auth.expires) > Date.now())) return {};
+          throw new TwelveZXError('12ZX 登录令牌已过期，请重新打开网页登录', {
+            code: 'needs_login', signIn: 'expired',
+          });
+        }
         const session = await refreshSession(auth);
         try {
           const user = await readSelf(session.access);
