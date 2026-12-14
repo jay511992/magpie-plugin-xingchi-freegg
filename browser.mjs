@@ -263,6 +263,194 @@ function parseJarvisAuthBundle(body) {
   }
 }
 
+function parseTwelveZXAuthBundle(body) {
+  let payload;
+  try {
+    payload = JSON.parse(body);
+  } catch {
+    return null;
+  }
+  if (payload?.success !== true || !payload.data || typeof payload.data !== 'object') return null;
+  const data = payload.data;
+  const accessToken = typeof data.access_token === 'string' ? data.access_token.trim() : '';
+  const accessExpiresAt = Number(data.access_expires_at);
+  const expiresIn = Number(data.expires_in);
+  const expiresAt = accessExpiresAt > 1e12
+    ? accessExpiresAt
+    : Number.isFinite(accessExpiresAt) && accessExpiresAt > 0
+      ? accessExpiresAt * 1000
+      : Number.isFinite(expiresIn) && expiresIn > 0
+        ? Date.now() + expiresIn * 1000
+        : undefined;
+  const user = data.user && typeof data.user === 'object' ? data.user : null;
+  if (!accessToken || (expiresAt !== undefined && (!Number.isFinite(expiresAt) || expiresAt <= Date.now()))) return null;
+  return {
+    accessToken,
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
+    ...(user ? { user } : {}),
+  };
+}
+
+function twelveZXRefreshCookie(headers) {
+  const raw = Object.entries(headers ?? {}).find(([name]) => name.toLowerCase() === 'set-cookie')?.[1];
+  const values = Array.isArray(raw) ? raw : [raw];
+  for (const value of values) {
+    const match = String(value ?? '').match(/(?:^|[,;\s])new_api_refresh=([^;,\s]+)/);
+    if (match?.[1]) return match[1];
+  }
+  return '';
+}
+
+// Capture the normal site login/refresh response through CDP Network events.
+// Cloudflare and the site perform the login; this listener does not evaluate
+// page JavaScript, inspect storage, or submit credentials itself.
+export async function captureTwelveZXSession(
+  session,
+  {
+    origin = 'https://api.12zx.net',
+    timeoutMs = 5 * 60 * 1000,
+    WebSocketImpl = globalThis.WebSocket,
+    cdpTargetImpl = cdpTarget,
+  } = {},
+) {
+  const port = Number(session?.port);
+  if (!Number.isFinite(port) || port <= 0) throw new Error('12ZX 登录会话缺少调试端口');
+  const siteOrigin = new URL(origin).origin;
+  const deadline = Date.now() + timeoutMs;
+  let target = null;
+  while (Date.now() < deadline && session?.isActive?.() !== false) {
+    target = await cdpTargetImpl(port, `${siteOrigin}/`);
+    if (target?.webSocketDebuggerUrl) break;
+    await new Promise(resolve => setTimeout(resolve, Math.min(500, Math.max(1, deadline - Date.now()))));
+  }
+  if (!target?.webSocketDebuggerUrl) throw new Error('12ZX 登录页未就绪或已关闭');
+
+  return new Promise((resolve, reject) => {
+    let ws;
+    let settled = false;
+    let nextId = 1;
+    let enableId = 0;
+    let enableTimer;
+    let bundle = null;
+    let refreshToken = '';
+    const requests = new Map();
+    const extraCookies = new Map();
+    const pendingCommands = new Map();
+    const inFlight = new Set();
+    let cookieLookup = 0;
+    const timer = setTimeout(() => finish(new Error('12ZX 网页登录超时，请重新发起登录')), Math.max(1, deadline - Date.now()));
+
+    function finish(error, value) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(enableTimer);
+      try { ws?.close(); } catch {}
+      if (error) reject(error);
+      else resolve(value);
+    }
+
+    function completeIfReady() {
+      if (bundle && refreshToken) {
+        finish(null, { ...bundle, refreshToken });
+      }
+    }
+
+    try {
+      ws = new WebSocketImpl(target.webSocketDebuggerUrl);
+    } catch (error) {
+      finish(error);
+      return;
+    }
+    ws.onopen = () => {
+      enableId = nextId++;
+      enableTimer = setTimeout(() => finish(new Error('无法监听 12ZX 网页登录响应')), 5000);
+      ws.send(JSON.stringify({ id: enableId, method: 'Network.enable', params: {} }));
+    };
+    ws.onerror = () => finish(new Error('12ZX 网页登录监听连接失败'));
+    ws.onclose = () => {
+      if (!settled) finish(new Error('12ZX 登录浏览器已关闭，未捕获到完整登录响应'));
+    };
+    ws.onmessage = event => {
+      let message;
+      try { message = JSON.parse(String(event.data)); } catch { return; }
+
+      if (message.id === enableId) {
+        clearTimeout(enableTimer);
+        if (message.error) finish(new Error('无法监听 12ZX 网页登录响应'));
+        return;
+      }
+      if (cookieLookup && message.id === cookieLookup) {
+        cookieLookup = 0;
+        if (message.error) {
+          finish(new Error('12ZX 登录成功，但未能读取会话 Cookie，请重新发起登录'));
+          return;
+        }
+        const cookie = message.result?.cookies?.find(entry =>
+          entry.name === 'new_api_refresh' && typeof entry.value === 'string' && entry.value);
+        if (cookie) refreshToken = cookie.value;
+        completeIfReady();
+        return;
+      }
+      if (Number.isInteger(message.id) && pendingCommands.has(message.id)) {
+        const requestId = pendingCommands.get(message.id);
+        pendingCommands.delete(message.id);
+        inFlight.delete(requestId);
+        if (message.error || typeof message.result?.body !== 'string') return;
+        const body = message.result.base64Encoded
+          ? Buffer.from(message.result.body, 'base64').toString('utf8')
+          : message.result.body;
+        const found = parseTwelveZXAuthBundle(body);
+        if (found) {
+          bundle = found;
+          refreshToken = extraCookies.get(requestId) || requests.get(requestId)?.refreshToken || '';
+          completeIfReady();
+          if (!settled) {
+            cookieLookup = nextId++;
+            ws.send(JSON.stringify({
+              id: cookieLookup,
+              method: 'Network.getCookies',
+              params: { urls: [`${siteOrigin}/api/user/auth/refresh`] },
+            }));
+          }
+        }
+        return;
+      }
+
+      const params = message.params;
+      if (message.method === 'Network.responseReceived' && params?.response?.url) {
+        try {
+          const responseUrl = new URL(params.response.url);
+          if (responseUrl.origin !== siteOrigin ||
+              !['/api/user/login', '/api/user/login/2fa', '/api/user/passkey/login/finish',
+                '/api/user/auth/refresh'].includes(responseUrl.pathname) ||
+              params.response.status < 200 || params.response.status >= 400) return;
+          const cookie = twelveZXRefreshCookie(params.response.headers);
+          requests.set(params.requestId, { path: responseUrl.pathname, refreshToken: cookie });
+        } catch {}
+        return;
+      }
+      if (message.method === 'Network.responseReceivedExtraInfo') {
+        const cookie = twelveZXRefreshCookie(params?.headers);
+        if (cookie && params.requestId) {
+          extraCookies.set(params.requestId, cookie);
+        }
+        return;
+      }
+      if (message.method === 'Network.loadingFinished' && requests.has(params?.requestId) &&
+          !inFlight.has(params.requestId)) {
+        const id = nextId++;
+        inFlight.add(params.requestId);
+        pendingCommands.set(id, params.requestId);
+        ws.send(JSON.stringify({ id, method: 'Network.getResponseBody', params: { requestId: params.requestId } }));
+      } else if (message.method === 'Network.loadingFailed') {
+        requests.delete(params?.requestId);
+        inFlight.delete(params?.requestId);
+      }
+    };
+  });
+}
+
 // JarvisAI login responses already contain access_token, refresh_token and expires_in.
 // Capture those responses through CDP's Network domain so Cloudflare and the site
 // handle the login normally; this path never evaluates page JavaScript or storage.

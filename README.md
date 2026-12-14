@@ -1,6 +1,6 @@
 # 公益站管理
 
-Magpie 插件「公益站管理」（`magpie-plugin-freemodel`）：用一个插件管理十个公益站点供应商。基于 `magpie-plugin-xingchi@0.11.0`，保留原有七个供应商及其多账号、浏览器登录、模型分组、余额、签到和协议处理，并支持 FreeGG、雍和AI 与 JarvisAI。
+Magpie 插件「公益站管理」（`magpie-plugin-freemodel`）：用一个插件管理十一家公益站点供应商。基于 `magpie-plugin-xingchi@0.11.0`，保留原有七个供应商及其多账号、浏览器登录、模型分组、余额、签到和协议处理，并支持 FreeGG、雍和AI、JarvisAI 与 12ZX。
 
 ## 安装
 
@@ -10,6 +10,7 @@ magpie plugin login freegg
 magpie plugin login openminds
 magpie plugin login yonghe
 magpie plugin login jarvisai
+magpie plugin login twelvezx
 ```
 
 已有 Xingchi 或 OpenMinds 插件时，先用 `magpie plugin list` 查看安装状态，再选择由本插件服务的供应商，例如：
@@ -21,7 +22,7 @@ magpie plugin use magpie-plugin-freemodel xingchi
 
 对其余需要切换的供应商执行相同命令。供应商 ID 保持不变，既有账号继续使用；旧插件可保留作为回滚项。需要切回时，用同一命令指定旧插件名称。
 
-## 十个供应商分别保存账号
+## 十一家供应商分别保存账号
 
 | 供应商 ID | 站点 | 登录方式与签到 |
 | --- | --- | --- |
@@ -35,12 +36,15 @@ magpie plugin use magpie-plugin-freemodel xingchi
 | `freegg` | [FreeGG](https://freegg.app) | 长期只读令牌查询余额；独立模型 API Key |
 | `yonghe` | [雍和AI](https://a.12300.top/dashboard) | 浏览器、API Key、网页令牌；站点签到组件接口 |
 | `jarvisai` | [JarvisAI](https://jarvisai.to) | 模型 API Key；网页登录后可查余额、每日签到 |
+| `twelvezx` | [12ZX](https://api.12zx.net) | 网页登录与每日签到；不提供模型或余额 |
 
 登录命令为 `magpie plugin login <供应商 ID>`。模型前缀也是对应 ID，例如 `openminds/…`、`yonghe/…`、`jarvisai/…`。原七站和雍和AI 以邮箱区分同站多账号；早期保存在 `xingchi` 下、带有站点元数据的账号仍按原站点路由。
 
 原七站和雍和AI 的浏览器登录会打开独立 Chrome/Edge 窗口，使用临时 profile。登录后插件读取网页会话和可用模型 Key；登录过程可能创建缺少的分组 Key，或为插件创建的未分组 Key 补上分组。仅刷新模型目录不会创建 Key。
 
 可通过 `XINGCHI_BROWSER` 指定浏览器，通过 `XINGCHI_PROFILE` 指定临时 profile 的父目录。
+
+12ZX 登录会打开普通浏览器窗口，用户在站点完成登录、Cloudflare 和验证码后，插件通过 CDP Network 被动接收登录响应与会话 Cookie；不会读取网页脚本、执行 `Runtime.evaluate` 或代填密码。
 
 ## FreeGG：余额令牌与模型 Key 分开添加
 
@@ -65,6 +69,16 @@ magpie plugin login jarvisai
 模型调用固定使用 `https://jarvisai.to/v1/responses`，只支持流式 Responses 请求；不会改用 Chat Completions，也不会自动重试。请求会保留 ua-switcher 已注入的身份头；缺少时才按插件 `userAgent` 选项补齐。官网说明服务会话上限为 27 万 tokens，并建议在约 25 万时 compact；这是站点会话限制，不代表模型固有上下文窗口。除 low、medium、high、xhigh 外，GPT-6 系列可选 `max`，`gpt-6.3-astra` 在可用的供应商目录中还可选 `persistent`（需要 Codex CLI 0.177.0 或更新版本）。插件原样转发档位，实际支持情况以站点响应为准。
 
 使用前也请留意 JarvisAI 的隐私说明：站点会记录发送给模型的内容，并用于额度结算、处理故障、识别刷量以及研究和改进模型。不要在提示词中粘贴密码或密钥。
+
+## 12ZX：网页登录与每日签到
+
+```sh
+magpie plugin login twelvezx
+```
+
+在 Magpie 账号设置里启用每日签到，并保持 Magpie 运行。插件先读取网站和当前账号的签到状态；已签到或账号未开放签到时不会提交。需要 Cloudflare 或验证码时，请先在 12ZX 网页完成验证。签到最多提交一次，并重新读取状态确认；如果提交结果不明，当天不会自动重发。奖励按站点返回的原始额度单位显示，不换算成美元。
+
+12ZX 目前只接入网页登录和签到，不能用于模型调用或余额查询。
 
 ## 雍和AI：独立账号、模型目录与每日签到
 
@@ -145,11 +159,11 @@ Windows 打包脚本生成 npm TGZ、ZIP 和可安装目录，位置记录在 `d
 
 宿主测试自动发现本机 Magpie 的 Bun 和插件宿主，也可设置 `MAGPIE_BUN`、`MAGPIE_HOST`。它使用独立临时账号文件，网络仅连接本地 HTTP fixture；未安装宿主时该项会跳过。设置 `MAGPIE_PLUGIN_UNDER_TEST` 可检查解压后的打包目录或实际安装目录。测试记录放在系统临时目录，或 `MAGPIE_TEST_OUTPUT` 指定的目录。
 
-本地测试用例包含十个供应商注册、JarvisAI 模型 Key 与网页会话配对、余额只读、轮换续期、已签到不提交、单次签到与结果不明保护，以及流式 Responses；还覆盖 FreeGG 余额与模型 Key 分离、OpenMinds 旧账号/续期、异号续期拒绝、重定向领取保护、单次领取、模型工具调用与 SSE，以及宿主重启后的凭据保存。ChatflowsAI 用例包含增量文本与工具事件、旧缓冲选项、旧账号路由、未带结束事件的 SSE 原样转发和 cyber_policy 终止。雍和AI 用例包含站点隔离、面板请求头、签到字段、已签到时不再提交、领取结果不明、余额刷新不签到、无主动模型探测及 cyber_policy 终止。真实站点登录、真实模型调用、领取到账和次日调度仍需按下列清单验收。
+本地测试用例包含十一家供应商注册、12ZX 的网页登录响应捕获、账号身份核验、签到状态检查、单次提交与结果不明保护；还覆盖 JarvisAI 模型 Key 与网页会话配对、余额只读、轮换续期、流式 Responses，以及 FreeGG 余额与模型 Key 分离、OpenMinds 旧账号/续期、异号续期拒绝、重定向领取保护、单次领取、模型工具调用与 SSE，以及宿主重启后的凭据保存。ChatflowsAI 用例包含增量文本与工具事件、旧缓冲选项、旧账号路由、未带结束事件的 SSE 原样转发和 cyber_policy 终止。雍和AI 用例包含站点隔离、面板请求头、签到字段、已签到时不再提交、领取结果不明、余额刷新不签到、无主动模型探测及 cyber_policy 终止。12ZX 真实登录、签到到账和次日调度仍需按下列清单验收。
 
 ### 真实环境验收清单
 
-- [ ] Magpie 插件页显示本插件，十个供应商均可见；各供应商的服务来源选择本插件。
+- [ ] Magpie 插件页显示本插件，十一个供应商均可见；各供应商的服务来源选择本插件。
 - [ ] 原七站既有账号仍能读取对应站点余额和模型，不出现重复供应商或跨站账号覆盖。
 - [ ] ChatflowsAI 长回复逐步显示，工具调用可正常续发；旧配置中的 `bufferChatflowsStream: true` 不会恢复整段等待。
 - [ ] FreeGG 只读令牌显示正确余额；单独添加模型 Key 后能读取目录并完成一次模型请求。
@@ -161,8 +175,15 @@ Windows 打包脚本生成 npm TGZ、ZIP 和可安装目录，位置记录在 `d
 - [ ] JarvisAI 用 Codex（GPT）分组的 Key 刷新目录，确认可见模型与 `/v1/models` 返回一致，并完成一次流式 Responses 调用。
 - [ ] JarvisAI 选择“网页登录”方式配对模型 Key，确认浏览器登录成功后余额显示正确；仅 API Key 账号显示需要网页登录提示。
 - [ ] JarvisAI 当天已签到时不提交；执行一次自动签到并核对到账金额和重复调用状态；次日确认每日调度。
+- [ ] 12ZX 手动登录后能保存同一账号；未签到时最多提交一次并确认网站记录；开启每日签到后核对次日调度。
 
 ## 更新说明
+
+### 0.15.6 · 2026-12-14
+
+- 新增 12ZX 独立供应商，支持网页登录与每日签到，不接入模型和余额。
+- 登录响应按网站实际格式捕获 access token 与 HttpOnly refresh cookie；账号身份从只读资料接口确认，不执行页面脚本。
+- 签到前读取网站及账号签到状态，最多提交一次并回读确认；验证码由用户在网站完成，结果不明时当天不自动重发。
 
 ### 0.15.5 · 2026-12-14
 

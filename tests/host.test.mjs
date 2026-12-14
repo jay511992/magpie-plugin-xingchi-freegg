@@ -28,7 +28,7 @@ async function runtime() {
 async function hostFixture(t, executable) {
   const output = process.env.MAGPIE_TEST_OUTPUT ?? tmpdir();
   await mkdir(output, { recursive: true });
-  const directory = await mkdtemp(join(output, 'magpie-ten-provider-'));
+  const directory = await mkdtemp(join(output, 'magpie-eleven-provider-'));
   const authPath = join(directory, 'fixture-accounts.json');
   const pluginPath = process.env.MAGPIE_PLUGIN_UNDER_TEST ?? fileURLToPath(new URL('../', import.meta.url));
   const preload = fileURLToPath(new URL('./fixtures/route-fetch.mjs', import.meta.url));
@@ -39,7 +39,7 @@ async function hostFixture(t, executable) {
   const nextRefresh = 'fixture-next-refresh-' + 'f'.repeat(24);
   const claimed = new Set([2]);
   const traffic = [];
-  const state = { claimPosts: 0, refreshPosts: 0, expired: false, perksDone: false };
+  const state = { claimPosts: 0, refreshPosts: 0, expired: false, perksDone: false, twelveChecked: false };
   const server = createServer(async (request, response) => {
     try {
       const chunks = [];
@@ -56,6 +56,36 @@ async function hostFixture(t, executable) {
         response.end(JSON.stringify(value));
       };
       const panel = data => json({ code: 0, data });
+      if (source === 'https://api.12zx.net') {
+        const user = { id: 12, username: 'twelve-fixture' };
+        const success = data => json({ success: true, data });
+        if (path === '/api/status' && request.method === 'GET') {
+          assert.equal(request.headers.authorization, undefined);
+          return success({ checkin_enabled: true });
+        }
+        if (path === '/api/user/auth/refresh' && request.method === 'POST') {
+          state.refreshPosts++;
+          assert.equal(request.headers.origin, source);
+          assert.equal(request.headers.cookie, `new_api_refresh=${refresh}`);
+          const now = Math.floor(Date.now() / 1000);
+          state.accessExpires = now + 900;
+          response.setHeader('set-cookie', `new_api_refresh=${nextRefresh}; Path=/api/user/auth; HttpOnly; Secure`);
+          return success({ user, access_token: renewed, access_expires_at: state.accessExpires,
+            session: { expires_at: now + 30 * 86400 } });
+        }
+        assert.equal(request.headers.authorization, `Bearer ${renewed}`);
+        assert.equal(request.headers.cookie, undefined);
+        if (path === '/api/user/self' && request.method === 'GET') return success(user);
+        if (path === '/api/user/checkin' && request.method === 'GET') {
+          return success({ enabled: true, today_checked_in: state.twelveChecked, records: [] });
+        }
+        if (path === '/api/user/checkin' && request.method === 'POST') {
+          state.claimPosts++;
+          state.twelveChecked = true;
+          return success({ amount_awarded: 12000 });
+        }
+        return json({ error: 'Unexpected 12ZX fixture endpoint' }, 404);
+      }
       if (source === 'https://jarvisai.to') {
         if (path === '/api/v1/user/profile' || path.startsWith('/perks/api/')) {
           assert.equal(authorization, renewed);
@@ -122,7 +152,7 @@ async function hostFixture(t, executable) {
   });
   await new Promise(done => server.listen(0, '127.0.0.1', done));
   const origin = `http://127.0.0.1:${server.address().port}`;
-  const suppliers = ['xingchi', 'chatflowsai', 'omniai', 'apifuli', 'apikey-casa', 'qingxiang', 'openminds', 'freegg', 'yonghe', 'jarvisai'];
+  const suppliers = ['xingchi', 'chatflowsai', 'omniai', 'apifuli', 'apikey-casa', 'qingxiang', 'openminds', 'freegg', 'yonghe', 'jarvisai', 'twelvezx'];
   const hosts = [];
   const logs = [];
   const launch = async () => {
@@ -276,7 +306,61 @@ test('JarvisAI OAuth renews, shows balance and checks in once across a Magpie re
   assert.ok(traffic.every(request => request.source === 'https://jarvisai.to'));
 });
 
-test('Magpie loads all ten providers and persists API accounts through models, claims and restart', { timeout: 60000 }, async t => {
+test('12ZX registers check-in only, renews once and keeps the confirmation across a Magpie restart', { timeout: 60000 }, async t => {
+  const executable = await runtime();
+  if (!executable) return t.skip('Set MAGPIE_HOST and MAGPIE_BUN to run the installed Magpie host');
+  const { launch, suppliers, traffic, token, refresh, renewed, nextRefresh, state, authPath } = await hostFixture(t, executable);
+  const account = { provider: 'twelvezx', account: 'twelvezx#web' };
+  await writeFile(authPath, JSON.stringify({
+    [account.account]: {
+      type: 'oauth', accountId: '12', access: token(1), refresh, expires: Date.now() + 3 * 60_000,
+      metadata: { externalId: '12', identityLabel: 'old label' },
+    },
+  }));
+  const host = await launch();
+  const providers = await host.rpc('providers', { only: [], ask: ['twelvezx'] });
+  assert.deepEqual(providers.map(provider => provider.id).sort(), [...suppliers].sort());
+  const twelve = providers.find(provider => provider.id === 'twelvezx');
+  assert.deepEqual(twelve.methods.map(method => method.type), ['oauth']);
+  assert.match(twelve.methods[0].label, /网页登录/);
+  assert.equal(twelve.checkin, true);
+  assert.equal(twelve.usage, false);
+  assert.deepEqual(twelve.models, []);
+
+  const first = await host.rpc('checkin', account);
+  assert.equal(first.outcome, 'claimed', first.message);
+  assert.match(first.message, /12000 额度单位/);
+  assert.equal((await host.rpc('checkin', account)).outcome, 'done');
+  assert.equal(state.claimPosts, 1);
+  await host.stop();
+
+  const saved = JSON.parse(await readFile(authPath, 'utf8'))[account.account];
+  assert.equal(saved.access, renewed);
+  assert.equal(saved.refresh, nextRefresh);
+  assert.equal(saved.expires, state.accessExpires * 1000);
+  assert.equal(saved.metadata.externalId, '12');
+  assert.equal(saved.metadata.identityLabel, 'twelve-fixture');
+  assert.match(saved.metadata.lastCheckinDate, /^\d{4}-\d{2}-\d{2}$/);
+  assert.equal(saved.metadata.pendingCheckinDate, null);
+
+  const restarted = await launch();
+  const again = await restarted.rpc('checkin', account);
+  assert.equal(again.outcome, 'done', again.message);
+  // A stale site status must not trigger another claim or a false success.
+  state.twelveChecked = false;
+  const stale = await restarted.rpc('checkin', account);
+  assert.equal(stale.outcome, 'failed', stale.message);
+  assert.match(stale.message, /尚未确认.*未提交/);
+  assert.equal(state.refreshPosts, 1);
+  assert.equal(state.claimPosts, 1);
+  assert.ok(traffic.every(request => request.source === 'https://api.12zx.net'));
+  assert.deepEqual([...new Set(traffic.map(({ method, path }) => `${method} ${path}`))].sort(), [
+    'GET /api/status', 'GET /api/user/checkin', 'GET /api/user/self',
+    'POST /api/user/auth/refresh', 'POST /api/user/checkin',
+  ]);
+});
+
+test('Magpie loads all eleven providers and persists API accounts through models, claims and restart', { timeout: 60000 }, async t => {
   const executable = await runtime();
   if (!executable) return t.skip('Set MAGPIE_HOST and MAGPIE_BUN to run the installed Magpie host');
   const { launch, suppliers, traffic, key, token, refresh, renewed, nextRefresh, state, authPath, directory, pluginPath } =
@@ -383,7 +467,7 @@ test('Magpie loads all ten providers and persists API accounts through models, c
   await writeFile(join(directory, 'result.json'), JSON.stringify({
     passed: true, plugin: pluginPath, host: executable.host, bun: executable.bun,
     providers: suppliers, claimPosts, refreshPosts,
-    verified: ['ten provider registration', 'ChatflowsAI tools and incomplete SSE with obsolete buffering enabled',
+    verified: ['eleven provider registration', 'ChatflowsAI tools and incomplete SSE with obsolete buffering enabled',
       'ChatflowsAI cyber_policy survives host RPC without retry instructions or repeated upstream requests',
       'FreeGG wallet and model key', 'OpenMinds legacy API accounts',
       'live model catalog', 'Responses tools and SSE', 'isolated accounts', 'claim once', 'restart and refresh persistence'],

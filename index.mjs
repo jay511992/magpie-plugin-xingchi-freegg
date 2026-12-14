@@ -26,13 +26,14 @@ import { readFile, writeFile } from "node:fs/promises"
 import { dirname, join as joinPath } from "node:path"
 import { fileURLToPath } from "node:url"
 
-import { openBrowserSession, captureFreeggSession, captureJarvisAISession, startFreeggGithubOAuth } from "./browser.mjs"
+import { openBrowserSession, captureFreeggSession, captureJarvisAISession, captureTwelveZXSession, startFreeggGithubOAuth } from "./browser.mjs"
 import { countResponsesModelTurns, countUserInputs, isPersonalUserInput, packResponsesHistory } from "./history.mjs"
 import { createTurnLimitCache, isTurnLimit, parseTurnFeedback, turnLimitScope } from "./turn-limits.mjs"
 import { inspectStreamTurnLimit } from "./stream-limits.mjs"
 import { SITES, resolveSite, siteAccount } from "./sites.mjs"
 import { createFreeggPlugin } from "./freegg.mjs"
 import { createJarvisAIPlugin } from "./jarvisai.mjs"
+import { createTwelveZXPlugin } from "./twelvezx.mjs"
 import { cyberPolicyResponse } from "./cyber-policy.mjs"
 import { CODEX_FINGERPRINT_HEADERS, resolveBlindUserAgent } from "./ua.mjs"
 
@@ -2582,6 +2583,13 @@ export const JarvisAIPlugin = (input, options = {}) =>
   createJarvisAIPlugin(input, options, {
     browserLogin: openBrowserSession,
     captureLogin: captureJarvisAISession,
+  })
+
+// 12ZX：只提供网页登录与每日签到，不提供模型或余额接口。
+export const TwelveZXPlugin = (input, options = {}) =>
+  createTwelveZXPlugin(input, options, {
+    browserLogin: openBrowserSession,
+    captureLogin: captureTwelveZXSession,
   })
 
 // 星驰供应商；旧版合并供应商保存的带 metadata.site 账号仍按原站点路由，

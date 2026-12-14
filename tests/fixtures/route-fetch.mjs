@@ -10,6 +10,7 @@ const allowed = new Set([
   'https://apifuli.com', 'https://apikey.casa',
   'https://gogo.aiqingxiang.xyz', 'https://openminds.one',
   'https://freegg.app', 'https://a.12300.top', 'https://jarvisai.to',
+  'https://api.12zx.net',
 ]);
 const nativeFetch = globalThis.fetch;
 globalThis.fetch = (input, init) => {
@@ -20,5 +21,8 @@ globalThis.fetch = (input, init) => {
   }
   const headers = new Headers(request.headers);
   headers.set('x-magpie-fixture-origin', source.origin);
-  return nativeFetch(new Request(new URL(source.pathname + source.search, origin), request), { headers, redirect: 'error' });
+  const local = new URL(origin);
+  local.pathname = source.pathname;
+  local.search = source.search;
+  return nativeFetch(new Request(local, request), { headers, redirect: 'error' });
 };

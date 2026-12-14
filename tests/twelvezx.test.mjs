@@ -1,0 +1,340 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import * as plugins from '../index.mjs';
+import { createTwelveZXPlugin } from '../twelvezx.mjs';
+
+const ORIGIN = 'https://api.12zx.net';
+const ACCESS = 'fixture-12zx-access-token';
+const REFRESH = 'fixture-12zx-refresh-cookie';
+const RENEWED_ACCESS = 'fixture-12zx-renewed-access';
+const NEXT_REFRESH = 'fixture-12zx-next-refresh-cookie';
+
+function today() {
+  return new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
+function json(value, status = 200, headers = {}) {
+  return new Response(JSON.stringify(value), {
+    status,
+    headers: { 'content-type': 'application/json', ...headers },
+  });
+}
+
+function fixture(options = {}) {
+  const state = {
+    enabled: true,
+    siteEnabled: true,
+    checked: false,
+    sameDayRecord: false,
+    amountAwarded: 1200,
+    postMode: '',
+    identity: '77',
+    selfStatus: 200,
+    requests: [],
+    saved: [],
+    posts: 0,
+    latestAuth: null,
+    ...options,
+  };
+  const fetchImpl = async target => {
+    const request = target instanceof Request ? target : new Request(target);
+    const url = new URL(request.url);
+    const entry = {
+      method: request.method,
+      path: url.pathname,
+      headers: Object.fromEntries(request.headers.entries()),
+      body: await request.clone().text(),
+    };
+    state.requests.push(entry);
+
+    if (url.origin !== ORIGIN) throw new Error(`unexpected origin ${url.origin}`);
+    if (request.headers.get('authorization') !== `Bearer ${ACCESS}` &&
+        request.headers.get('authorization') !== `Bearer ${RENEWED_ACCESS}` &&
+        url.pathname !== '/api/status' && url.pathname !== '/api/user/auth/refresh') {
+      return json({ success: false, message: 'unauthorized' }, 401);
+    }
+    if (url.pathname === '/api/status') {
+      return json({ success: true, data: { checkin_enabled: state.siteEnabled } });
+    }
+    if (url.pathname === '/api/user/auth/refresh' && request.method === 'POST') {
+      assert.equal(request.headers.get('cookie'), `new_api_refresh=${REFRESH}`);
+      assert.equal(request.headers.get('origin'), ORIGIN);
+      return json({ success: true, data: {
+        access_token: RENEWED_ACCESS,
+        session: { expires_at: Math.floor(Date.now() / 1000) + 30 * 24 * 60 * 60 },
+        user: { id: Number(state.identity), username: 'fixture-user' },
+      } }, 200, { 'set-cookie': `new_api_refresh=${NEXT_REFRESH}; Path=/api/user/auth; HttpOnly; Secure` });
+    }
+    if (url.pathname === '/api/user/self' && request.method === 'GET') {
+      if (state.selfStatus !== 200) {
+        return json({ success: false, message: 'expired' }, state.selfStatus);
+      }
+      return json({ success: true, data: { id: Number(state.identity), username: 'fixture-user' } });
+    }
+    if (url.pathname === '/api/user/checkin' && request.method === 'GET') {
+      const records = state.checked || state.sameDayRecord
+        ? [{ checkin_date: today(), amount_awarded: state.amountAwarded }]
+        : [];
+      return json({ success: true, data: { enabled: state.enabled, today_checked_in: state.checked, records } });
+    }
+    if (url.pathname === '/api/user/checkin' && request.method === 'POST') {
+      state.posts++;
+      if (state.postMode === 'drop') throw new Error('fixture network interruption');
+      if (state.postMode === 'captcha') {
+        return json({ success: false, message: 'Turnstile captcha required' }, 403);
+      }
+      state.checked = true;
+      return json({ success: true, data: { amount_awarded: state.amountAwarded } });
+    }
+    return json({ success: false, message: `unexpected request ${request.method} ${url.pathname}` }, 404);
+  };
+
+  const auth = {
+    type: 'oauth',
+    access: ACCESS,
+    refresh: REFRESH,
+    expires: Date.now() + 5 * 60_000,
+    accountId: state.identity,
+    metadata: { externalId: state.identity, identityLabel: 'fixture-user' },
+  };
+  state.latestAuth ??= auth;
+  const authClient = {
+    async lock(_path, work) {
+      return work(structuredClone(state.latestAuth));
+    },
+    async set({ path, body }) {
+      assert.equal(path.id, 'twelvezx');
+      const saved = structuredClone(body);
+      state.saved.push(saved);
+      state.latestAuth = saved;
+    },
+  };
+  const input = { client: { auth: authClient } };
+  const plugin = createTwelveZXPlugin(input, {}, {
+    fetchImpl,
+    async browserLogin() { return { port: 9222, close: async () => {} }; },
+    async captureLogin() { return {}; },
+  });
+  return { state, auth, authClient, plugin, fetchImpl };
+}
+
+test('12ZX is an independent check-in-only Magpie provider', async () => {
+  const f = fixture();
+  const plugin = await f.plugin;
+  assert.equal(typeof plugins.TwelveZXPlugin, 'function');
+  assert.equal(plugin.provider.id, 'twelvezx');
+  assert.equal(plugin.auth.provider, 'twelvezx');
+  assert.equal(plugin.auth.rotating, true);
+  assert.deepEqual(plugin.auth.methods.map(method => method.id), ['web']);
+  assert.equal(typeof plugin.auth.checkin, 'function');
+  assert.equal(plugin.auth.usage, undefined);
+  assert.equal(plugin.provider.models, undefined);
+  assert.equal(plugin.auth.loader, undefined);
+});
+
+test('12ZX website login waits for the normal browser login and validates check-in access', async () => {
+  const f = fixture();
+  let browserArgs;
+  let captureArgs;
+  const plugin = await createTwelveZXPlugin({}, {}, {
+    fetchImpl: f.fetchImpl,
+    async browserLogin(...args) {
+      browserArgs = args;
+      return { port: 9222, close: async () => {} };
+    },
+    async captureLogin(...args) {
+      captureArgs = args;
+      return {
+        accessToken: ACCESS,
+        refreshToken: REFRESH,
+      };
+    },
+  });
+  const method = plugin.auth.methods[0];
+  const started = await method.authorize({});
+
+  assert.equal(browserArgs[0], `${ORIGIN}/login`);
+  assert.equal(browserArgs[1].targetPrefix, `${ORIGIN}/`);
+  assert.match(captureArgs[0].port.toString(), /9222/);
+  assert.equal(started.opened, true);
+  assert.equal(started.method, 'auto');
+  assert.match(started.instructions, /浏览器/);
+  const result = await started.callback();
+
+  assert.equal(result.type, 'success');
+  assert.equal(result.access, ACCESS);
+  assert.equal(result.refresh, REFRESH);
+  assert.equal(result.accountId, '77');
+  assert.equal(result.metadata.externalId, '77');
+  assert.deepEqual(f.state.requests.map(request => `${request.method} ${request.path}`), [
+    'GET /api/user/self',
+    'GET /api/user/checkin',
+  ]);
+  assert.equal(f.state.requests.every(request => request.headers.authorization === `Bearer ${ACCESS}`), true);
+});
+
+test('12ZX already-checked accounts never submit another check-in', async () => {
+  const f = fixture({ checked: true });
+  const plugin = await f.plugin;
+  const result = await plugin.auth.checkin(async () => f.auth);
+
+  assert.equal(result.outcome, 'done');
+  assert.equal(f.state.posts, 0);
+  assert.equal(f.state.requests.filter(request => request.path === '/api/user/checkin').length, 1);
+});
+
+test('12ZX respects the per-account check-in enabled flag', async () => {
+  const f = fixture({ enabled: false });
+  const plugin = await f.plugin;
+  const result = await plugin.auth.checkin(async () => f.auth);
+
+  assert.equal(result.outcome, 'inactive');
+  assert.equal(f.state.posts, 0);
+});
+
+test('12ZX does not let a same-day record override the site status flag', async () => {
+  const f = fixture({ sameDayRecord: true });
+  const plugin = await f.plugin;
+  const result = await plugin.auth.checkin(async () => f.auth);
+
+  assert.equal(result.outcome, 'failed');
+  assert.match(result.message, /不一致|核对/);
+  assert.equal(f.state.posts, 0);
+});
+
+test('12ZX does not report done when its local day marker conflicts with the site status', async () => {
+  const f = fixture();
+  f.state.latestAuth = {
+    ...f.auth,
+    metadata: { ...f.auth.metadata, lastCheckinDate: today() },
+  };
+  const plugin = await f.plugin;
+  const result = await plugin.auth.checkin(async () => f.auth);
+
+  assert.equal(result.outcome, 'failed');
+  assert.match(result.message, /网站尚未确认|核对/);
+  assert.equal(f.state.posts, 0);
+});
+
+test('12ZX submits once, confirms the reward, and saves the Beijing day', async () => {
+  const f = fixture();
+  const plugin = await f.plugin;
+  const result = await plugin.auth.checkin(async () => f.auth);
+
+  assert.equal(result.outcome, 'claimed');
+  assert.equal(result.credit, undefined);
+  assert.match(result.message, /签到已确认/);
+  assert.equal(f.state.posts, 1);
+  assert.equal(f.state.saved[0].metadata.pendingCheckinDate, today());
+  assert.equal(f.state.saved.at(-1).metadata.lastCheckinDate, today());
+  assert.equal(f.state.saved.at(-1).metadata.pendingCheckinDate, null);
+  assert.deepEqual(f.state.requests.map(request => `${request.method} ${request.path}`), [
+    'GET /api/user/self',
+    'GET /api/status',
+    'GET /api/user/checkin',
+    'POST /api/user/checkin',
+    'GET /api/user/checkin',
+  ]);
+  for (const request of f.state.requests) {
+    assert.equal(request.headers.origin, ORIGIN);
+    assert.match(request.headers['user-agent'], /^codex_cli_rs\//);
+    assert.equal(request.headers.originator, 'codex_cli_rs');
+    assert.equal(request.headers['x-codex-window-id'], request.headers['session-id']);
+  }
+  assert.equal(f.state.requests.find(request => request.method === 'POST').headers.authorization, `Bearer ${ACCESS}`);
+});
+
+test('12ZX keeps an uncertain submission pending and does not send it twice', async () => {
+  const f = fixture({ postMode: 'drop' });
+  const plugin = await f.plugin;
+  const first = await plugin.auth.checkin(async () => f.auth);
+  const second = await plugin.auth.checkin(async () => f.auth);
+
+  assert.equal(first.outcome, 'failed');
+  assert.match(first.message, /不会重复|结果待确认/);
+  assert.equal(second.outcome, 'failed');
+  assert.equal(f.state.posts, 1);
+  assert.equal(f.state.latestAuth.metadata.pendingCheckinDate, today());
+});
+
+test('12ZX does not submit across midnight while saving the pending day', async t => {
+  let timestamp = Date.parse('2026-12-14T15:59:59Z');
+  t.mock.method(Date, 'now', () => timestamp);
+  const f = fixture();
+  const originalSet = f.authClient.set;
+  t.mock.method(f.authClient, 'set', async request => {
+    await originalSet(request);
+    if (request.body.metadata.pendingCheckinDate === '2026-12-14') timestamp += 2000;
+  });
+  const plugin = await f.plugin;
+  const result = await plugin.auth.checkin(async () => f.auth);
+
+  assert.equal(result.outcome, 'failed');
+  assert.match(result.message, /日期.*变化.*尚未提交/);
+  assert.equal(f.state.posts, 0);
+  assert.equal(f.state.latestAuth.metadata.pendingCheckinDate, '2026-12-14');
+
+  const nextDay = await plugin.auth.checkin(async () => f.auth);
+  assert.equal(nextDay.outcome, 'claimed');
+  assert.equal(f.state.posts, 1);
+  assert.equal(f.state.latestAuth.metadata.lastCheckinDate, '2026-12-15');
+});
+
+test('12ZX captcha result asks for a manual website check-in', async () => {
+  const f = fixture({ postMode: 'captcha' });
+  const plugin = await f.plugin;
+  const result = await plugin.auth.checkin(async () => f.auth);
+  const retry = await plugin.auth.checkin(async () => f.auth);
+
+  assert.equal(result.outcome, 'captcha');
+  assert.match(result.message, /官网.*安全验证并手动签到/);
+  assert.match(result.message, /本日不会重复提交/);
+  assert.equal(retry.outcome, 'failed');
+  assert.match(retry.message, /不会再次提交|不会再次/);
+  assert.equal(f.state.posts, 1);
+  f.state.checked = true;
+  const manualCheckin = await plugin.auth.checkin(async () => f.auth);
+  assert.equal(manualCheckin.outcome, 'done');
+  assert.equal(f.state.latestAuth.metadata.pendingCheckinDate, null);
+});
+
+test('12ZX refuses to check in if the locked account changed', async () => {
+  const f = fixture({ latestAuth: {
+    type: 'oauth', access: ACCESS, refresh: REFRESH, expires: Date.now() + 300_000,
+    accountId: '88', metadata: { externalId: '88' },
+  } });
+  const plugin = await f.plugin;
+  const result = await plugin.auth.checkin(async () => f.auth);
+
+  assert.equal(result.outcome, 'failed');
+  assert.match(result.message, /账号.*变化|其他账号/);
+  assert.equal(f.state.requests.length, 0);
+  assert.equal(f.state.posts, 0);
+});
+
+test('12ZX refresh rotates the access token and cookie without changing the account', async () => {
+  const f = fixture();
+  const expired = { ...f.auth, expires: Date.now() - 1 };
+  const plugin = await f.plugin;
+  const renewed = await plugin.auth.refresh(expired);
+
+  assert.equal(renewed.access, RENEWED_ACCESS);
+  assert.equal(renewed.refresh, NEXT_REFRESH);
+  assert.equal(renewed.accountId, '77');
+  assert.ok(renewed.expires > Date.now());
+  assert.equal(f.state.requests[0].path, '/api/user/auth/refresh');
+  assert.equal(f.state.requests[1].path, '/api/user/self');
+  assert.equal(f.state.requests[0].headers.cookie, `new_api_refresh=${REFRESH}`);
+  assert.equal(f.state.requests[0].headers.authorization, undefined);
+  assert.ok(renewed.expires < Date.now() + 16 * 60_000,
+    'access-token expiry must not reuse the longer session expiry');
+});
+
+test('12ZX does not hide an expired session when profile verification fails', async () => {
+  const f = fixture({ selfStatus: 401 });
+  const plugin = await f.plugin;
+  await assert.rejects(
+    plugin.auth.refresh({ ...f.auth, expires: Date.now() - 1 }),
+    error => error?.signIn === 'expired' && error?.code === 'needs_login',
+  );
+});
