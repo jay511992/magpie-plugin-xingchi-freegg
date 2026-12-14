@@ -121,7 +121,10 @@ test('JarvisAI API Key login verifies the live model catalog and lists available
   assert.equal(models['gpt-6.1-sol'].api.url, API_BASE);
   assert.equal(models['gpt-6.1-sol'].api.npm, '@ai-sdk/openai');
   assert.equal(models['gpt-6.1-sol'].limit.context, 270000);
-  assert.deepEqual(Object.keys(models['gpt-6.3-astra'].variants), ['low', 'medium', 'high', 'xhigh']);
+  const efforts = ['low', 'medium', 'high', 'xhigh', 'max'];
+  assert.deepEqual(Object.keys(models['gpt-6.1-sol'].variants), efforts);
+  assert.deepEqual(Object.keys(models['gpt-6-astra'].variants), efforts);
+  assert.deepEqual(Object.keys(models['gpt-6.3-astra'].variants), [...efforts, 'persistent']);
 });
 
 test('JarvisAI model access rejects an invalid key without exposing it in the error', async () => {

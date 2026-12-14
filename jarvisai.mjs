@@ -37,6 +37,8 @@ function modelEntry(id, model) {
     positiveInteger(model.context_length ?? model.context_window, SESSION_CONTEXT_LIMIT));
   const output = Math.min(context, positiveInteger(model.max_output_tokens ?? model.output_limit, DEFAULT_OUTPUT_LIMIT));
   const efforts = ['low', 'medium', 'high', 'xhigh'];
+  if (/^gpt-6(?:[.-]|$)/i.test(id)) efforts.push('max');
+  if (id === 'gpt-6.3-astra') efforts.push('persistent');
   const supportsTools = model.supports_tools !== false && model.tool_call !== false;
   return {
     id,

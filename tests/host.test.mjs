@@ -60,7 +60,11 @@ async function hostFixture(t, executable) {
         if (path === '/api/v1/user/profile' || path.startsWith('/perks/api/')) {
           assert.equal(authorization, renewed);
         }
-        if (path === '/v1/models') assert.equal(authorization, key(1));
+        if (path === '/v1/models') {
+          assert.equal(authorization, key(1));
+          return json({ data: [{ id: 'gpt-6.1-sol' }, { id: 'gpt-6.3-astra' }] });
+        }
+        if (path === '/v1/responses') traffic.at(-1).effort = body.reasoning?.effort;
         if (path === '/perks/api/status' && request.method === 'GET') {
           return json({ user: { id: 1 }, checkin: { today: '20261214', done: state.perksDone, amount: 5 } });
         }
@@ -201,21 +205,25 @@ test('JarvisAI signs in, refreshes the catalog and streams Responses in Magpie',
   const catalog = rows.find(provider => provider.id === 'jarvisai');
   assert.equal(catalog.signedIn, true);
   assert.equal(catalog.fellBack, false, catalog.listError);
-  assert.deepEqual(catalog.models.map(model => model.id), ['gpt-6.1-sol']);
-  const model = catalog.models[0];
-  assert.equal(model.npm, '@ai-sdk/openai');
-  assert.equal(model.url, 'https://jarvisai.to/v1');
-  const reply = await host.rpc('fetch', {
-    provider: catalog.id, account: account.account, model: model.id, npm: model.npm,
-    url: `${model.url}/responses`, method: 'POST', headers: { 'content-type': 'application/json' },
-    body: Buffer.from(JSON.stringify({ model: model.apiId, input: 'local JarvisAI smoke', stream: true })).toString('base64'),
-  });
-  assert.equal(reply.status, 200);
-  assert.match(reply.text, /host-stream-ok/);
-  assert.match(reply.text, /response.completed/);
+  assert.deepEqual(catalog.models.map(model => model.id).sort(), ['gpt-6.1-sol', 'gpt-6.3-astra']);
+  for (const [id, effort] of [['gpt-6.1-sol', 'max'], ['gpt-6.3-astra', 'persistent']]) {
+    const model = catalog.models.find(entry => entry.id === id);
+    assert.ok(model.variants.includes(effort));
+    assert.equal(model.npm, '@ai-sdk/openai');
+    assert.equal(model.url, 'https://jarvisai.to/v1');
+    const reply = await host.rpc('fetch', {
+      provider: catalog.id, account: account.account, model: model.id, npm: model.npm,
+      url: `${model.url}/responses`, method: 'POST', headers: { 'content-type': 'application/json' },
+      body: Buffer.from(JSON.stringify({ model: model.apiId, reasoning: { effort }, input: 'local JarvisAI smoke', stream: true })).toString('base64'),
+    });
+    assert.equal(reply.status, 200);
+    assert.match(reply.text, /host-stream-ok/);
+    assert.match(reply.text, /response.completed/);
+    assert.equal(traffic.at(-1).effort, effort);
+  }
   assert.ok(traffic.every(request => request.source === 'https://jarvisai.to'));
   assert.deepEqual(traffic.map(({ method, path }) => `${method} ${path}`), [
-    'GET /v1/models', 'GET /v1/models', 'POST /v1/responses',
+    'GET /v1/models', 'GET /v1/models', 'POST /v1/responses', 'POST /v1/responses',
   ]);
 });
 
