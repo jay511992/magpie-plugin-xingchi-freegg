@@ -1,6 +1,6 @@
 # 公益站管理
 
-Magpie 插件「公益站管理」（`magpie-plugin-xingchi-freegg`）：用一个插件管理十个公益站点供应商。基于 `magpie-plugin-xingchi@0.11.0`，保留原有七个供应商及其多账号、浏览器登录、模型分组、余额、签到和协议处理，并支持 FreeGG、雍和AI 与 JarvisAI。
+Magpie 插件「公益站管理」（`magpie-plugin-freemodel`）：用一个插件管理十个公益站点供应商。基于 `magpie-plugin-xingchi@0.11.0`，保留原有七个供应商及其多账号、浏览器登录、模型分组、余额、签到和协议处理，并支持 FreeGG、雍和AI 与 JarvisAI。
 
 ## 安装
 
@@ -15,8 +15,8 @@ magpie plugin login jarvisai
 已有 Xingchi 或 OpenMinds 插件时，先用 `magpie plugin list` 查看安装状态，再选择由本插件服务的供应商，例如：
 
 ```sh
-magpie plugin use magpie-plugin-xingchi-freegg openminds
-magpie plugin use magpie-plugin-xingchi-freegg xingchi
+magpie plugin use magpie-plugin-freemodel openminds
+magpie plugin use magpie-plugin-freemodel xingchi
 ```
 
 对其余需要切换的供应商执行相同命令。供应商 ID 保持不变，既有账号继续使用；旧插件可保留作为回滚项。需要切回时，用同一命令指定旧插件名称。
@@ -115,7 +115,7 @@ copy(JSON.stringify({
 - 原七站与雍和AI 的模型规格和推理选项沿用基底；雍和AI 不发送工具能力探测请求，也暂不向 Magpie 声明模型支持工具调用。FreeGG 仅使用实时目录，通用规格为 `128000` 上下文、`32768` 输出。JarvisAI 仅读取实时模型目录，按站点文档设置 27 万 tokens 的会话上限；实际能力与额度以上游为准。
 
 ```sh
-magpie plugin options magpie-plugin-xingchi-freegg '{"historyPacking":true,"preserveMax":true,"codexAutoHandoff":false,"codexAutoOpen":true}'
+magpie plugin options magpie-plugin-freemodel '{"historyPacking":true,"preserveMax":true,"codexAutoHandoff":false,"codexAutoOpen":true}'
 ```
 
 `bufferChatflowsStream` 已移除，旧配置中保留该字段也会被忽略。
@@ -163,6 +163,10 @@ Windows 打包脚本生成 npm TGZ、ZIP 和可安装目录，位置记录在 `d
 - [ ] JarvisAI 当天已签到时不提交；执行一次自动签到并核对到账金额和重复调用状态；次日确认每日调度。
 
 ## 更新说明
+
+### 0.15.5 · 2026-12-14
+
+- npm/Magpie 包标识改为 `magpie-plugin-freemodel`；GitHub 安装地址暂保留原仓库地址，避免更新入口失效。
 
 ### 0.15.4 · 2026-12-14
 

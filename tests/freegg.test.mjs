@@ -119,7 +119,7 @@ async function fixture(t, initial = {}) {
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const origin = `http://127.0.0.1:${server.address().port}`;
-  const directory = await mkdtemp(join(tmpdir(), 'magpie-xingchi-freegg-'));
+  const directory = await mkdtemp(join(tmpdir(), 'magpie-freemodel-'));
   const saved = [];
   const input = { directory, client: { auth: {
     async set({ path, body }) {
