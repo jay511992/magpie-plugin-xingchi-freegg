@@ -62,7 +62,7 @@ magpie plugin login jarvisai
 
 插件验证 Key 后读取 `/v1/models`，目录以该 Key 实际可用的模型为准；[官方教程](https://jarvisai.to/guide/)列出的模型包括 `gpt-6.1-sol`、`gpt-6.3-astra` 和上一代 `gpt-6-astra`。余额从网站个人资料读取，按美元显示；刷新余额不会提交签到。每日签到先读 `GET /perks/api/status`，已签到时不提交；未签到时只发一次 `POST /perks/api/checkin`，随后再查状态确认。请求结果不明时当天会保留待确认标记，不会自动重复提交。
 
-模型调用固定使用 `https://jarvisai.to/v1/responses`，只支持流式 Responses 请求；不会改用 Chat Completions，也不会自动重试。请求会保留 ua-switcher 已注入的身份头；缺少时才按插件 `userAgent` 选项补齐。官网说明服务会话上限为 27 万 tokens，并建议在约 25 万时 compact；这是站点会话限制，不代表模型固有上下文窗口。除 low、medium、high、xhigh 外，GPT-6 系列可选 `max`，`gpt-6.3-astra` 还可选 `persistent`（需要 Codex CLI 0.177.0 或更新版本）。插件原样转发档位，实际支持情况以站点响应为准。
+模型调用固定使用 `https://jarvisai.to/v1/responses`，只支持流式 Responses 请求；不会改用 Chat Completions，也不会自动重试。请求会保留 ua-switcher 已注入的身份头；缺少时才按插件 `userAgent` 选项补齐。官网说明服务会话上限为 27 万 tokens，并建议在约 25 万时 compact；这是站点会话限制，不代表模型固有上下文窗口。除 low、medium、high、xhigh 外，GPT-6 系列可选 `max`，`gpt-6.3-astra` 在可用的供应商目录中还可选 `persistent`（需要 Codex CLI 0.177.0 或更新版本）。插件原样转发档位，实际支持情况以站点响应为准。
 
 使用前也请留意 JarvisAI 的隐私说明：站点会记录发送给模型的内容，并用于额度结算、处理故障、识别刷量以及研究和改进模型。不要在提示词中粘贴密码或密钥。
 
@@ -163,6 +163,10 @@ Windows 打包脚本生成 npm TGZ、ZIP 和可安装目录，位置记录在 `d
 - [ ] JarvisAI 当天已签到时不提交；执行一次自动签到并核对到账金额和重复调用状态；次日确认每日调度。
 
 ## 更新说明
+
+### 0.15.4 · 2026-12-14
+
+- 各供应商的 `gpt-6.3-astra` 模型目录新增 `persistent` 推理档位。
 
 ### 0.15.3 · 2026-12-14
 

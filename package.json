@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-xingchi-freegg",
-  "version": "0.15.3",
+  "version": "0.15.4",
   "description": "公益站管理：Xingchi 多站点、FreeGG、雍和AI 与 JarvisAI 共十个独立供应商的 Magpie 插件",
   "type": "module",
   "main": "./index.mjs",

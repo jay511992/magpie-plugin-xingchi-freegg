@@ -3,8 +3,11 @@ import { createServer } from 'node:http';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { test } from 'node:test';
-import * as plugins from '../index.mjs';
+
+const directory = process.env.MAGPIE_PLUGIN_UNDER_TEST ?? fileURLToPath(new URL('../', import.meta.url));
+const plugins = await import(pathToFileURL(join(directory, 'index.mjs')).href);
 
 const TOKEN = 'freegg-readonly-' + 's'.repeat(24);
 const API_KEY = 'sk-freegg-model-' + 'k'.repeat(24);
@@ -108,7 +111,9 @@ async function fixture(t, initial = {}) {
       if (state.maskTokenKeys) return reply(response, { success: true, data: token.key });
       return reply(response, { success: true, data: token.fullKey ?? token.key });
     }
-    if (path === '/v1/models') return reply(response, { data: [{ id: 'gpt-fixture', display_name: 'Fixture Model' }] });
+    if (path === '/v1/models') return reply(response, {
+      data: state.models ?? [{ id: 'gpt-fixture', display_name: 'Fixture Model' }]
+    });
     if (path === '/v1/responses') return reply(response, { id: 'fixture-response' });
     return reply(response, { error: `Unexpected fixture request: ${request.method} ${path}` }, 404);
   });
@@ -195,6 +200,25 @@ test('FreeGG verifies the model API key, lists live models, and blocks cross-ori
   assert.equal(f.state.requests.at(-1).authorization, `Bearer ${API_KEY}`);
   await assert.rejects(loader.fetch('https://example.invalid/v1/responses'), /同源/);
   assert.ok(f.state.requests.every(request => request.authorization !== `Bearer ${API_KEY}` || request.path.startsWith('/v1/')));
+});
+
+test('FreeGG exposes and forwards persistent for GPT-6.3-Astra', async t => {
+  const f = await fixture(t, { models: [{ id: 'gpt-6.3-astra', display_name: 'GPT-6.3 Astra' }] });
+  const auth = { type: 'api', key: API_KEY };
+  const models = await f.plugin.provider.models({}, { auth });
+  const model = models['gpt-6.3-astra'];
+  assert.deepEqual(Object.keys(model.variants), ['low', 'medium', 'high', 'xhigh', 'max', 'persistent']);
+
+  const loader = await f.plugin.auth.loader(async () => auth);
+  const response = await loader.fetch(`${f.origin}/v1/responses`, {
+    method: 'POST',
+    body: JSON.stringify({
+      model: 'gpt-6.3-astra', input: 'fixture', stream: true,
+      reasoning: { effort: 'persistent' }
+    })
+  });
+  assert.equal(response.status, 200);
+  assert.equal(JSON.parse(f.state.requests.at(-1).body).reasoning.effort, 'persistent');
 });
 
 test('FreeGG oauth loader attaches the discovered model key to model requests', async t => {

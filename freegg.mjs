@@ -48,13 +48,24 @@ function number(value) {
 }
 
 function modelEntry(model, baseUrl) {
+  const reasoningEfforts = model.id === 'gpt-6.3-astra'
+    ? ['low', 'medium', 'high', 'xhigh', 'max', 'persistent']
+    : undefined;
   return {
     id: model.id, name: model.display_name ?? model.id,
     api: { id: model.id, url: baseUrl, npm: '@ai-sdk/openai' },
     limit: { context: 128000, output: 32768 },
+    ...(reasoningEfforts ? {
+      reasoning: true,
+      variants: Object.fromEntries(reasoningEfforts.map(effort => [effort, {}]))
+    } : {}),
     tool_call: true,
     modalities: { input: ['text'], output: ['text'] },
-    capabilities: { temperature: true, toolcall: true, attachment: false, input: { text: true }, output: { text: true } }
+    capabilities: {
+      temperature: true,
+      ...(reasoningEfforts ? { reasoning: true } : {}),
+      toolcall: true, attachment: false, input: { text: true }, output: { text: true }
+    }
   };
 }
 
