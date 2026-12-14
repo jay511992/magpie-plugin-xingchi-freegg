@@ -168,6 +168,25 @@ Windows 打包脚本生成 npm TGZ、ZIP 和可安装目录，位置记录在 `d
 
 - 各供应商的 `gpt-6.3-astra` 模型目录新增 `persistent` 推理档位。
 
+使用插件 `0.15.4` / Magpie `0.1.6430`，于 2026-12-14 验收 `gpt-6.3-astra` 的 `persistent` 档位：
+
+| 供应商 | 实测结果 |
+| --- | --- |
+| 星驰 Xingchi | 当天已有成功用量记录 |
+| OmniAI | Codex CLI 实测通过，返回 `OK` |
+| Apifuli | Codex CLI 实测通过，返回 `OK` |
+| OpenMinds | Codex CLI 实测通过，返回 `OK` |
+| JarvisAI | Codex CLI 实测通过，返回 `OK` |
+| 轻享AI | Codex CLI 实测通过，返回 `OK` |
+| FreeGG | 当时账号目录没有该模型，未测 |
+| 雍和AI | 当时账号目录没有该模型，未测 |
+| Apikey Casa | 当时账号目录没有该模型，未测 |
+| ChatflowsAI | 按要求跳过，未访问或测试 |
+
+五家 CLI 实测均按会话 ID 核对 Magpie 用量记录；星驰复用当天已有记录。上述成功记录均为 `effort=persistent`、HTTP `200`、`served_model=gpt-6.3-astra`、`error=false`、`swapped=false`、`handed_on=false`，没有模型切换或转交其他路由。
+
+本次验收确认该档位的请求能成功完成；`effort` 是 Magpie 记录的请求档位，不能据此判断上游实际投入的推理量或推理质量。
+
 ### 0.15.3 · 2026-12-14
 
 - `jarvisai`：刷新模型目录后，GPT-6 系列新增 `max`，`gpt-6.3-astra` 另增 `persistent`。
