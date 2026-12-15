@@ -57,11 +57,23 @@ async function hostFixture(t, executable) {
       };
       const panel = data => json({ code: 0, data });
       if (source === 'https://api.12zx.net') {
-        const user = { id: 12, username: 'twelve-fixture' };
+        const user = { id: 12, username: 'twelve-fixture', quota: 3750000 };
         const success = data => json({ success: true, data });
         if (path === '/api/status' && request.method === 'GET') {
           assert.equal(request.headers.authorization, undefined);
-          return success({ checkin_enabled: true });
+          return success({ checkin_enabled: true, quota_per_unit: 250000 });
+        }
+        if (path === '/v1/models') {
+          assert.equal(authorization, key(1));
+          assert.equal(request.headers.cookie, undefined);
+          return json({ data: [{ id: 'gpt-6.1-sol' }, { id: 'gpt-6.3-astra' }] });
+        }
+        if (path === '/v1/responses') {
+          assert.equal(authorization, key(1));
+          assert.equal(request.headers.cookie, undefined);
+          response.setHeader('content-type', 'text/event-stream');
+          response.end('event: response.completed\ndata: {"type":"response.completed","response":{"output":[],"status":"completed"}}\n\n');
+          return;
         }
         if (path === '/api/user/auth/refresh' && request.method === 'POST') {
           state.refreshPosts++;
@@ -306,7 +318,7 @@ test('JarvisAI OAuth renews, shows balance and checks in once across a Magpie re
   assert.ok(traffic.every(request => request.source === 'https://jarvisai.to'));
 });
 
-test('12ZX registers check-in only, renews once and keeps the confirmation across a Magpie restart', { timeout: 60000 }, async t => {
+test('12ZX registers model and balance support, renews once and keeps check-in across restart', { timeout: 60000 }, async t => {
   const executable = await runtime();
   if (!executable) return t.skip('Set MAGPIE_HOST and MAGPIE_BUN to run the installed Magpie host');
   const { launch, suppliers, traffic, token, refresh, renewed, nextRefresh, state, authPath } = await hostFixture(t, executable);
@@ -321,11 +333,16 @@ test('12ZX registers check-in only, renews once and keeps the confirmation acros
   const providers = await host.rpc('providers', { only: [], ask: ['twelvezx'] });
   assert.deepEqual(providers.map(provider => provider.id).sort(), [...suppliers].sort());
   const twelve = providers.find(provider => provider.id === 'twelvezx');
-  assert.deepEqual(twelve.methods.map(method => method.type), ['oauth']);
+  assert.deepEqual(twelve.methods.map(method => method.type), ['oauth', 'api']);
   assert.match(twelve.methods[0].label, /网页登录/);
   assert.equal(twelve.checkin, true);
-  assert.equal(twelve.usage, false);
+  assert.equal(twelve.usage, true);
   assert.deepEqual(twelve.models, []);
+
+  const wallet = await host.rpc('usage', account);
+  assert.equal(wallet.error, '');
+  assert.equal(wallet.balance, '15.00 USD');
+  assert.equal(state.claimPosts, 0);
 
   const first = await host.rpc('checkin', account);
   assert.equal(first.outcome, 'claimed', first.message);
@@ -358,6 +375,50 @@ test('12ZX registers check-in only, renews once and keeps the confirmation acros
     'GET /api/status', 'GET /api/user/checkin', 'GET /api/user/self',
     'POST /api/user/auth/refresh', 'POST /api/user/checkin',
   ]);
+});
+
+test('12ZX host loads paired model keys and keeps them separate from web balance credentials', { timeout: 60000 }, async t => {
+  const executable = await runtime();
+  if (!executable) return t.skip('Set MAGPIE_HOST and MAGPIE_BUN to run the installed Magpie host');
+  const { launch, key, token, state, authPath } = await hostFixture(t, executable);
+  const account = { provider: 'twelvezx', account: 'twelvezx#paired' };
+  await writeFile(authPath, JSON.stringify({ [account.account]: {
+    type: 'oauth', accountId: '12', access: token(1), refresh: '', expires: 0,
+    metadata: { modelKey: key(1), externalId: '12', identityLabel: 'twelve-fixture' },
+  } }));
+  const host = await launch();
+  const catalog = (await host.rpc('providers', { only: [], ask: ['twelvezx'], refresh: ['twelvezx'] }))
+    .find(provider => provider.id === 'twelvezx');
+  assert.equal(catalog.fellBack, false, catalog.listError);
+  assert.deepEqual(catalog.models.map(model => model.id).sort(), ['gpt-6.1-sol', 'gpt-6.3-astra']);
+  const model = catalog.models.find(entry => entry.id === 'gpt-6.3-astra');
+  assert.ok(model.variants.includes('persistent'));
+  assert.equal(model.url, 'https://api.12zx.net/v1');
+  const response = await host.rpc('fetch', {
+    ...account, model: model.id, npm: model.npm,
+    url: `${model.url}/responses`, method: 'POST', headers: { 'content-type': 'application/json' },
+    body: Buffer.from(JSON.stringify({ model: model.apiId, input: 'local fixture', stream: true })).toString('base64'),
+  });
+  assert.equal(response.status, 200);
+  assert.match(response.text, /response.completed/);
+  assert.equal((await host.rpc('usage', account)).balance, '15.00 USD');
+  assert.equal(state.claimPosts, 0);
+});
+
+test('12ZX API-key-only accounts discover catalog and call model API without becoming balance credentials', { timeout: 60000 }, async t => {
+  const executable = await runtime();
+  if (!executable) return t.skip('Set MAGPIE_HOST and MAGPIE_BUN to run the installed Magpie host');
+  const { launch, key, state } = await hostFixture(t, executable);
+  const host = await launch();
+  const signedIn = await host.rpc('apiKey', {
+    provider: 'twelvezx', method: 1, inputs: { apiKey: key(1) },
+  });
+  assert.equal(signedIn.ok, true, signedIn.error);
+  const catalog = (await host.rpc('providers', { only: [], ask: ['twelvezx'], refresh: ['twelvezx'] }))
+    .find(provider => provider.id === 'twelvezx');
+  assert.equal(catalog.fellBack, false, catalog.listError);
+  assert.deepEqual(catalog.models.map(model => model.id).sort(), ['gpt-6.1-sol', 'gpt-6.3-astra']);
+  assert.equal(state.claimPosts, 0);
 });
 
 test('12ZX keeps an access-only web account for check-in while its token is active', { timeout: 60000 }, async t => {

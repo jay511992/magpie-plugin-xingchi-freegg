@@ -37,6 +37,8 @@ function fixture(options = {}) {
     saved: [],
     posts: 0,
     latestAuth: null,
+    quota: 3750000,
+    quotaPerUnit: 250000,
     ...options,
   };
   const fetchImpl = async target => {
@@ -51,13 +53,18 @@ function fixture(options = {}) {
     state.requests.push(entry);
 
     if (url.origin !== ORIGIN) throw new Error(`unexpected origin ${url.origin}`);
+    if (url.pathname === '/v1/models' && request.method === 'GET') {
+      assert.equal(request.headers.get('authorization'), 'Bearer fixture-12zx-model-key');
+      assert.equal(request.headers.get('cookie'), null);
+      return json({ data: [{ id: 'gpt-6.1-sol' }] });
+    }
     if (request.headers.get('authorization') !== ACCESS &&
         request.headers.get('authorization') !== RENEWED_ACCESS &&
         url.pathname !== '/api/status' && url.pathname !== '/api/user/auth/refresh') {
       return json({ success: false, message: 'unauthorized' }, 401);
     }
     if (url.pathname === '/api/status') {
-      return json({ success: true, data: { checkin_enabled: state.siteEnabled } });
+      return json({ success: true, data: { checkin_enabled: state.siteEnabled, quota_per_unit: state.quotaPerUnit } });
     }
     if (url.pathname === '/api/user/auth/refresh' && request.method === 'POST') {
       assert.equal(request.headers.get('cookie'), `new_api_refresh=${REFRESH}`);
@@ -72,7 +79,7 @@ function fixture(options = {}) {
       if (state.selfStatus !== 200) {
         return json({ success: false, message: 'expired' }, state.selfStatus);
       }
-      return json({ success: true, data: { id: Number(state.identity), username: 'fixture-user' } });
+      return json({ success: true, data: { id: Number(state.identity), username: 'fixture-user', quota: state.quota } });
     }
     if (url.pathname === '/api/user/checkin' && request.method === 'GET') {
       const advanceClock = state.advanceOnCheckinGet;
@@ -124,18 +131,62 @@ function fixture(options = {}) {
   return { state, auth, authClient, plugin, fetchImpl };
 }
 
-test('12ZX is an independent check-in-only Magpie provider', async () => {
+test('12ZX registers model, balance and check-in capabilities independently', async () => {
   const f = fixture();
   const plugin = await f.plugin;
   assert.equal(typeof plugins.TwelveZXPlugin, 'function');
   assert.equal(plugin.provider.id, 'twelvezx');
   assert.equal(plugin.auth.provider, 'twelvezx');
   assert.equal(plugin.auth.rotating, true);
-  assert.deepEqual(plugin.auth.methods.map(method => method.id), ['web']);
+  assert.deepEqual(plugin.auth.methods.map(method => method.id), ['web', 'key']);
   assert.equal(typeof plugin.auth.checkin, 'function');
-  assert.equal(plugin.auth.usage, undefined);
-  assert.equal(plugin.provider.models, undefined);
-  assert.equal(plugin.auth.loader, undefined);
+  assert.equal(typeof plugin.auth.usage, 'function');
+  assert.equal(typeof plugin.provider.models, 'function');
+  assert.equal(typeof plugin.auth.loader, 'function');
+});
+
+test('12ZX queries balance for an existing web login without signing in or submitting check-in', async () => {
+  const f = fixture();
+  const plugin = await f.plugin;
+  const result = await plugin.auth.usage(async () => f.auth);
+  assert.equal(result.balance, '15.00 USD');
+  assert.deepEqual(result.windows, [{ name: '账户余额', balance: 15, unit: 'USD' }]);
+  assert.equal(f.state.posts, 0);
+  assert.equal(f.state.saved.length, 0);
+  assert.deepEqual(f.state.requests.map(request => request.path), ['/api/user/self', '/api/status']);
+});
+
+test('12ZX API-only accounts explain how to enable balance without using the key as a panel token', async () => {
+  const f = fixture();
+  const result = await (await f.plugin).auth.usage(async () => ({ type: 'api', key: 'model-fixture' }));
+  assert.match(result.windows[0].display, /网页登录/);
+  assert.equal(f.state.requests.length, 0);
+});
+
+for (const invalid of [{ quota: null }, { quota: -1 }, { quotaPerUnit: 0 }, { quotaPerUnit: null }]) {
+  test(`12ZX rejects unconfirmed balance values ${JSON.stringify(invalid)}`, async () => {
+    const f = fixture(invalid);
+    const result = await (await f.plugin).auth.usage(async () => f.auth);
+    assert.match(result.error, /余额|换算/);
+    assert.deepEqual(result.windows, []);
+    assert.equal(f.state.posts, 0);
+  });
+}
+
+test('12ZX balance rejects a changed locked account without querying or expiring it', async () => {
+  const f = fixture({ latestAuth: { type: 'oauth', access: ACCESS, accountId: 'other' } });
+  const result = await (await f.plugin).auth.usage(async () => f.auth);
+  assert.match(result.error, /账号.*变化/);
+  assert.equal(result.signIn, undefined);
+  assert.equal(f.state.requests.length, 0);
+});
+
+test('12ZX expired balance token requests a new login and never submits check-in', async () => {
+  const f = fixture({ selfStatus: 401 });
+  const result = await (await f.plugin).auth.usage(async () => f.auth);
+  assert.equal(result.signIn, 'expired');
+  assert.deepEqual(result.windows, []);
+  assert.equal(f.state.posts, 0);
 });
 
 test('12ZX does not proactively refresh an access-only login with unknown expiry', async () => {
@@ -205,6 +256,18 @@ test('12ZX saves an access-token-only login after confirming the website identit
   assert.equal(result.expires, 0, 'an opaque site token has no invented expiry');
   assert.equal(result.accountId, '77');
   assert.deepEqual(state.requests.map(request => request.path), ['/api/user/self']);
+  assert.equal(state.closed, 1);
+});
+
+test('12ZX web login optionally pairs a model key without using it for panel authentication', async () => {
+  const { state, authorize } = await loginFixture({ capture: () => ({ accessToken: ACCESS }) });
+  const modelKey = 'fixture-12zx-model-key';
+  const result = await (await authorize({ apiKey: modelKey })).callback();
+  assert.equal(result.type, 'success');
+  assert.equal(result.metadata.modelKey, modelKey);
+  assert.equal(result.access, ACCESS);
+  assert.equal(state.requests[1].headers.authorization, ACCESS);
+  assert.equal(state.requests[0].path, '/v1/models');
   assert.equal(state.closed, 1);
 });
 

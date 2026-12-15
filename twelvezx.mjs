@@ -1,5 +1,6 @@
 import { CODEX_FINGERPRINT_HEADERS, resolveBlindUserAgent } from './ua.mjs';
 import { cyberPolicyResponse } from './cyber-policy.mjs';
+import { createTwelveZXModels } from './twelvezx-models.mjs';
 import { mkdir, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -81,6 +82,7 @@ export async function createTwelveZXPlugin(
   input = {}, options = {}, { fetchImpl = fetch, browserLogin, captureLogin } = {},
 ) {
   const userAgent = resolveBlindUserAgent(options?.userAgent);
+  const modelApi = createTwelveZXModels({ fetchImpl, userAgent });
   const directory = String(input?.directory ?? input?.worktree ?? '').trim();
   const checkinDirectory = directory ? join(directory, 'twelvezx-checkins') : '';
   const attemptedDays = new Set();
@@ -466,11 +468,55 @@ export async function createTwelveZXPlugin(
     }
   }
 
-  async function websiteLogin(_inputs, { signal: startSignal } = {}) {
+  async function usage(getAuth, _provider, { signal } = {}) {
+    const auth = await getAuth().catch(() => undefined);
+    if (auth?.type !== 'oauth' || (!auth.access && !auth.refresh)) {
+      return {
+        plan: '12ZX 模型 API Key',
+        windows: [{ name: '账户余额', display: '添加 12ZX 网页登录账号后可查询余额和签到', aside: true }],
+      };
+    }
+    try {
+      return await withFreshAccount(auth, signal, async (current, _persist, knownUser) => {
+        const user = knownUser ?? await readSelf(current.access, signal);
+        const checked = validateIdentity(user, identity(current));
+        const status = await readJson('/api/status', { signal });
+        const quota = Number(user.quota);
+        const quotaPerUnit = Number(status?.quota_per_unit);
+        if (user.quota === null || user.quota === undefined || !Number.isFinite(quota) || quota < 0 ||
+            status?.quota_per_unit === null || status?.quota_per_unit === undefined ||
+            !Number.isFinite(quotaPerUnit) || quotaPerUnit <= 0) {
+          throw new TwelveZXError('12ZX 未返回可确认的余额或额度换算比例');
+        }
+        const balance = quota / quotaPerUnit;
+        if (!Number.isFinite(balance)) throw new TwelveZXError('12ZX 余额数值异常');
+        return {
+          user: checked.identityLabel, plan: '12ZX',
+          balance: `${balance.toFixed(2)} USD`,
+          windows: [{ name: '账户余额', balance, unit: 'USD' }],
+        };
+      });
+    } catch (error) {
+      if (error?.code === 'cyber_policy') throw error;
+      return {
+        ...(error?.signIn ? { signIn: error.signIn } : {}),
+        error: String(error?.message ?? '12ZX 余额查询失败'), windows: [],
+      };
+    }
+  }
+
+  async function websiteLogin(values, { signal: startSignal } = {}) {
     const cancelled = { type: 'failed', error: '12ZX 网页登录已取消' };
     if (startSignal?.aborted) return cancelled;
     if (typeof browserLogin !== 'function' || typeof captureLogin !== 'function') {
       return { type: 'failed', error: 'Magpie 未提供 12ZX 网页登录能力' };
+    }
+    let modelKey;
+    try {
+      if (String(values?.apiKey ?? '').trim()) modelKey = modelApi.validateKey(values.apiKey);
+      if (modelKey) await modelApi.models({}, { auth: { key: modelKey }, signal: startSignal });
+    } catch (error) {
+      return { type: 'failed', error: error.message };
     }
     let session;
     try {
@@ -539,7 +585,7 @@ export async function createTwelveZXPlugin(
             refresh: found.refreshToken ?? '',
             expires,
             accountId: checked.externalId,
-            metadata: checked,
+            metadata: { ...checked, ...(modelKey ? { modelKey } : {}) },
           };
         } catch (error) {
           return { type: 'failed', error: String(error?.message ?? '12ZX 登录确认失败').slice(0, 500) };
@@ -556,8 +602,9 @@ export async function createTwelveZXPlugin(
       config.provider ??= {};
       config.provider.twelvezx = {
         ...config.provider.twelvezx,
-        name: '12ZX 签到',
+        name: '12ZX',
         npm: '@ai-sdk/openai',
+        api: `${ORIGIN}/v1`,
         models: {},
       };
     },
@@ -567,10 +614,15 @@ export async function createTwelveZXPlugin(
       methods: typeof browserLogin === 'function' ? [{
         id: 'web',
         type: 'oauth',
-        label: '12ZX 网页登录（每日签到）',
-        prompts: [],
+        label: '12ZX 网页登录（余额、签到，可配对模型 Key）',
+        prompts: [{
+          type: 'password', key: 'apiKey',
+          message: '可选：填写 12ZX 控制台的模型 API Key；留空仅查询余额与签到',
+        }],
         authorize: websiteLogin,
-      }] : [],
+      }, modelApi.method] : [modelApi.method],
+      usage,
+      loader: modelApi.loader,
       checkin,
       async refresh(auth) {
         if (auth?.type !== 'oauth') return {};
@@ -597,6 +649,7 @@ export async function createTwelveZXPlugin(
     },
     provider: {
       id: 'twelvezx',
+      models: modelApi.models,
     },
   };
 }

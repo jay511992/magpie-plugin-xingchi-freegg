@@ -2585,7 +2585,7 @@ export const JarvisAIPlugin = (input, options = {}) =>
     captureLogin: captureJarvisAISession,
   })
 
-// 12ZX：只提供网页登录与每日签到，不提供模型或余额接口。
+// 12ZX：网页登录查询余额/签到；模型请求使用独立 API Key。
 export const TwelveZXPlugin = (input, options = {}) =>
   createTwelveZXPlugin(input, options, {
     browserLogin: openBrowserSession,
