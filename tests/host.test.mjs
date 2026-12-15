@@ -68,7 +68,10 @@ async function hostFixture(t, executable) {
           site.refresh = `${nextRefresh}-${state.refreshPosts}`;
           site.access = `${renewed}-${state.refreshPosts}`;
           response.setHeader('set-cookie', `new_api_refresh=${site.refresh}; Path=/api/user/auth; HttpOnly; Secure`);
-          return success({ access_token: site.access, session: { expires_at: Math.floor(Date.now() / 1000) + 86400 } });
+          const now = Math.floor(Date.now() / 1000);
+          site.accessExpires = now + 900;
+          return success({ access_token: site.access, access_expires_at: site.accessExpires,
+            session: { expires_at: now + 30 * 86400 } });
         }
         assert.equal(request.method, 'GET');
         assert.equal(request.headers.cookie, undefined);
@@ -76,8 +79,11 @@ async function hostFixture(t, executable) {
           assert.equal(request.headers.authorization, undefined);
           return success({ checkin_enabled: site.enabled, quota_per_unit: 250000 });
         }
-        assert.equal(request.headers.authorization, `Bearer ${site.access}`);
         // Magpie builds provider info before usage/checkin. This account has no model keys.
+        if (path === '/api/user/self' && request.headers.authorization !== `Bearer ${site.access}`) {
+          return json({ success: false, code: 'AUTH_TOKEN_EXPIRED' }, 401);
+        }
+        assert.equal(request.headers.authorization, `Bearer ${site.access}`);
         if (path === '/api/token/') return success({ items: [], total: 0 });
         if (path === '/api/user/self') return success({ id: 51, username: 'freegg-fixture', quota: 3750000 });
         if (path === '/api/user/checkin') {
@@ -353,11 +359,11 @@ test('FreeGG shows read-only check-in status beside the balance and reloads it a
   if (!executable) return t.skip('Set MAGPIE_HOST and MAGPIE_BUN to run the installed Magpie host');
   const { launch, traffic, token, refresh, state, authPath } = await hostFixture(t, executable);
   const account = { provider: 'freegg', account: 'freegg#web' };
-  const site = { enabled: false, refresh, access: token(1) };
+  const site = { enabled: false, refresh, access: null };
   state.freegg = site;
   await writeFile(authPath, JSON.stringify({
     [account.account]: {
-      type: 'oauth', accountId: '51', access: site.access, refresh, expires: Date.now() + 3600000,
+      type: 'oauth', accountId: '51', access: token(1), refresh, expires: Date.now() + 3600000,
       metadata: { externalId: '51', lastQuota: 3500000 },
     },
   }));
@@ -390,7 +396,8 @@ test('FreeGG shows read-only check-in status beside the balance and reloads it a
   assert.equal(saved.refresh, site.refresh);
   assert.equal(saved.access, site.access);
   assert.equal(saved.metadata.externalId, '51');
-  assert.ok(saved.expires > Date.now());
+  assert.ok(saved.expires > Date.now() && saved.expires < Date.now() + 20 * 60_000);
+  assert.ok(Math.abs(saved.expires - site.accessExpires * 1000) < 1000);
 
   site.checked = false;
   const restarted = await launch();
@@ -403,6 +410,36 @@ test('FreeGG shows read-only check-in status beside the balance and reloads it a
   assert.deepEqual([...new Set(traffic.map(({ method, path }) => `${method} ${path}`))].sort(), [
     'GET /api/status', 'GET /api/token/', 'GET /api/user/checkin', 'GET /api/user/self', 'POST /api/user/auth/refresh',
   ]);
+});
+
+test('FreeGG host keeps a fresh GitHub session without spending its refresh cookie', { timeout: 60000 }, async t => {
+  const executable = await runtime();
+  if (!executable) return t.skip('Set MAGPIE_HOST and MAGPIE_BUN to run the installed Magpie host');
+  const { launch, traffic, token, refresh, state, authPath } = await hostFixture(t, executable);
+  const account = { provider: 'freegg', account: 'freegg#fresh' };
+  const site = { enabled: true, checked: true, refresh, access: token(1) };
+  state.freegg = site;
+  await writeFile(authPath, JSON.stringify({
+    [account.account]: {
+      type: 'oauth', accountId: '51', access: site.access, refresh,
+      // Even a legacy 30-day expiry must not force a refresh while the access token still works.
+      expires: Date.now() + 30 * 24 * 3600_000,
+      metadata: { externalId: '51' },
+    },
+  }));
+
+  const host = await launch();
+  const wallet = await host.rpc('usage', account);
+  assert.equal(wallet.error, '');
+  assert.equal(wallet.balance, '15.00 USD');
+  assert.equal(wallet.windows.find(window => window.name === '每日签到')?.display, '今日已签到');
+  const checkin = await host.rpc('checkin', account);
+  assert.equal(checkin.outcome, 'done');
+  assert.equal(checkin.message, '今日已签到');
+  assert.equal(checkin.credit, 0);
+  assert.equal(state.refreshPosts, 0);
+  assert.ok(traffic.every(request => request.source === 'https://freegg.app'));
+  assert.equal(traffic.some(request => request.path === '/api/user/auth/refresh'), false);
 });
 
 test('12ZX registers model and balance support, renews once and keeps check-in across restart', { timeout: 60000 }, async t => {

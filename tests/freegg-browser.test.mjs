@@ -31,11 +31,13 @@ const fakeTarget = () => Promise.resolve({
 });
 
 test('captureFreeggSession confirms via hint cookie and saves the rotated cookie', async t => {
+  const accessExpiry = Math.floor(Date.now() / 1000) + 900;
   const bundle = {
     success: true,
     data: {
       access_token: 'access-token',
-      session: { expires_at: Math.floor(Date.now() / 1000) + 3600 },
+      access_expires_at: accessExpiry,
+      session: { expires_at: Math.floor(Date.now() / 1000) + 30 * 24 * 3600 },
       user: { id: 51, username: 'freegg-fixture' },
     },
   };
@@ -58,7 +60,42 @@ test('captureFreeggSession confirms via hint cookie and saves the rotated cookie
   );
   assert.equal(found.access, 'access-token');
   assert.equal(found.refresh, 'rotated-cookie');
+  assert.equal(found.expires, accessExpiry * 1000);
+  assert.ok(found.expires < bundle.data.session.expires_at * 1000);
   assert.equal(found.user.id, 51);
+});
+
+test('captureFreeggSession uses the short access-token TTL when only the long session expiry is returned', async t => {
+  const startedAt = Date.now();
+  const bundle = {
+    success: true,
+    data: {
+      access_token: 'not-a-jwt',
+      session: { expires_at: Math.floor(Date.now() / 1000) + 30 * 24 * 3600 },
+      user: { id: 52, username: 'freegg-fallback' },
+    },
+  };
+  FakeWebSocket.replies = {
+    'Network.enable': () => ({ result: {} }),
+    'Runtime.evaluate': message => {
+      const expr = String(message.params?.expression ?? '');
+      if (expr.includes('new_api_has_session')) return { result: { result: { value: true } } };
+      if (expr.includes('/api/user/auth/refresh')) return { result: { result: { value: bundle } } };
+      return { result: { result: { value: null } } };
+    },
+    'Network.getCookies': () => ({ result: { cookies: [{ name: 'new_api_refresh', value: 'rotated-cookie' }] } }),
+  };
+  const original = globalThis.WebSocket;
+  globalThis.WebSocket = FakeWebSocket;
+  t.after(() => { globalThis.WebSocket = original; });
+  FakeWebSocket.instances.length = 0;
+  const found = await captureFreeggSession(
+    { port: 9222, origin: 'https://freegg.app' },
+    { pollMs: 1, confirmRetryMs: 1, WebSocketImpl: FakeWebSocket, cdpTargetImpl: fakeTarget },
+  );
+  assert.ok(found.expires >= startedAt + 15 * 60 * 1000);
+  assert.ok(found.expires <= Date.now() + 15 * 60 * 1000);
+  assert.ok(found.expires < bundle.data.session.expires_at * 1000);
 });
 
 test('captureFreeggSession prefers the confirm response set-cookie event', async t => {

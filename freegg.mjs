@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 
 import { CODEX_FINGERPRINT_HEADERS, resolveBlindUserAgent } from './ua.mjs';
 import { cyberPolicyResponse } from './cyber-policy.mjs';
+import { freeggAccessExpiresAt } from './freegg-session.mjs';
 
 const ORIGIN = 'https://freegg.app';
 const icon = `data:image/png;base64,${readFileSync(new URL('./icons/128.png', import.meta.url)).toString('base64')}`;
@@ -10,6 +11,7 @@ class SiteError extends Error {
   constructor(code, message = {
     needs_login: 'FreeGG 令牌已失效或被撤销，请重新生成并更新账号',
     needs_attention: 'FreeGG 要求人工验证，请在网站完成验证后重试',
+    refresh_conflict: 'FreeGG 会话刚刚续期或状态冲突，请稍后刷新额度',
     cancelled: '操作已取消',
     error: 'FreeGG 请求失败或响应格式异常'
   }[code]) {
@@ -179,30 +181,52 @@ export async function createFreeggPlugin(input = {}, options = {}, { fetchImpl: 
     } catch {
       throw new SiteError(signal?.aborted ? 'cancelled' : 'error', 'FreeGG 会话刷新请求失败');
     }
+    let body;
+    try { body = await response.json(); } catch {
+      if (signal?.aborted) throw new SiteError('cancelled');
+    }
+    const stopped = cyberPolicyResponse(body, { id: 'freegg' }, response.status);
+    if (stopped) {
+      const classified = await stopped.json();
+      const error = new SiteError('cyber_policy', classified.error.message);
+      error.err_type = 'cyber_policy';
+      throw error;
+    }
     if (response.status === 429) {
       // 限流不是会话过期:保持已登录状态,把等待时间如实交给调用方。
       const retryAfter = Number(response.headers.get('retry-after'));
       const wait = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : 60;
       throw new SiteError('error', `FreeGG 站点限流,请约 ${wait} 秒后重试`);
     }
-    if (response.status === 401 || response.status === 403 || response.status === 409) {
-      const expired = new SiteError('needs_login', 'FreeGG 登录会话已过期，请重新用 GitHub 登录');
-      expired.signIn = 'expired';
-      throw expired;
+    if (response.status === 401) {
+      if (['AUTH_TOKEN_EXPIRED', 'AUTH_SESSION_REVOKED', 'AUTH_UNAUTHORIZED'].includes(body?.code)) {
+        const expired = new SiteError('needs_login', 'FreeGG 登录会话已过期，请重新用 GitHub 登录');
+        expired.signIn = 'expired';
+        throw expired;
+      }
+      throw new SiteError('error', 'FreeGG 拒绝了会话续期，但未确认登录已失效');
     }
-    let body;
-    try { body = await response.json(); } catch { throw new SiteError('error', 'FreeGG 会话刷新响应格式异常'); }
+    if (response.status === 403) {
+      if (body?.code === 'AUTH_ORIGIN_FORBIDDEN') {
+        throw new SiteError('needs_attention', 'FreeGG 拒绝了会话来源；请检查登录来源设置后再试');
+      }
+      throw new SiteError('needs_attention');
+    }
+    if (response.status === 409) {
+      if (['AUTH_REFRESH_RACE', 'AUTH_SESSION_MISMATCH'].includes(body?.code)) throw new SiteError('refresh_conflict');
+      throw new SiteError('error', 'FreeGG 会话续期发生冲突，未更改登录状态');
+    }
     const bundle = body?.success === true ? body.data : undefined;
     const refreshCookie = (response.headers.getSetCookie?.() ?? [])
       .map(entry => /(?:^|;\s*)new_api_refresh=([^;]+)/.exec(entry)?.[1])
       .find(Boolean);
     const access = bundle?.access_token;
-    const expires = Number(bundle?.session?.expires_at);
+    const expires = freeggAccessExpiresAt(bundle);
     if (!response.ok || !refreshCookie || typeof access !== 'string' || !access ||
         !Number.isFinite(expires) || expires <= 0) {
       throw new SiteError('error', 'FreeGG 会话刷新未返回完整的轮换凭据');
     }
-    return { access, refresh: refreshCookie, expires: expires * 1000 };
+    return { access, refresh: refreshCookie, expires };
   }
 
   const externalId = auth => auth?.metadata?.externalId ?? auth?.accountId;
@@ -244,15 +268,33 @@ export async function createFreeggPlugin(input = {}, options = {}, { fetchImpl: 
       const current = latest && typeof latest === 'object' ? latest : initial;
       const expectedId = lockedAccountId(initial, current);
       if (current?.type !== 'oauth' || !current.refresh) return undefined;
-      const bundle = await refreshSession(current.refresh, signal);
       let profile;
       let account;
+      if (typeof current.access === 'string' && current.access) {
+        try {
+          profile = await callJson('/api/user/self', { token: current.access, signal });
+        } catch (error) {
+          if (error?.code !== 'needs_login') throw error;
+        }
+      }
+      if (profile) {
+        account = accountIdentity(profile);
+        if (expectedId != null && account.externalId !== String(expectedId)) {
+          throw new SiteError('needs_login', 'FreeGG 返回了另一个账号，请确认网站登录后重新添加');
+        }
+        return { profile, auth: current };
+      }
+
+      const bundle = await refreshSession(current.refresh, signal);
       try {
         profile = await callJson('/api/user/self', { token: bundle.access, signal });
         account = accountIdentity(profile);
       } catch (error) {
         // 资料查询失败也不能丢失已轮换的 cookie；不把旧余额当成新查询结果。
         await authClient.set({ path: { id: 'freegg' }, body: oauthAccount(current, bundle, null) });
+        if (error?.code === 'needs_login' && bundle.expires <= Date.now()) {
+          throw new SiteError('error', 'FreeGG 返回的访问令牌已到期；已保存新续期会话，请检查系统时间后稍后刷新额度');
+        }
         throw error;
       }
       if (expectedId != null && account.externalId !== String(expectedId)) {
@@ -440,6 +482,9 @@ export async function createFreeggPlugin(input = {}, options = {}, { fetchImpl: 
           throw new SiteError('error', `FreeGG 签到状态查询失败：${error?.message ?? '请稍后重试'}`);
         });
     }
+    if (auth?.type === 'oauth' && !auth.refresh && auth.access) {
+      return serial(auth.metadata?.externalId ?? auth.access, () => checkinStatusFor(auth.access, signal));
+    }
     if (auth?.type !== 'oauth' || !auth.refresh) {
       return {
         outcome: auth?.type === 'oauth' ? 'ineligible' : 'inactive',
@@ -500,6 +545,9 @@ export async function createFreeggPlugin(input = {}, options = {}, { fetchImpl: 
     },
     auth: {
       provider: 'freegg', icon, methods, usage, checkin,
+      rotating: true,
+      keepAlive: false,
+      refreshLead: 60_000,
       async refresh(auth) {
         if (auth?.type !== 'oauth' || !auth.refresh) return {};
         const bundle = await refreshSession(auth.refresh);
@@ -543,9 +591,11 @@ export async function createFreeggPlugin(input = {}, options = {}, { fetchImpl: 
         // GitHub 账号:优先用已保存的模型 key;没有则用面板会话发现一次。
         let key = auth.metadata?.modelKey;
         if (!key) {
-          key = await discoverModelKey(auth, signal);
+          const current = await rotateAccount(auth, signal);
+          if (!current) return {};
+          key = await discoverModelKey(current.auth, signal);
           if (!key) return {};
-          await persistModelKey(auth, key);
+          await persistModelKey(current.auth, key);
         }
         return catalog(key, signal);
       }

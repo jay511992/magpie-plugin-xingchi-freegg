@@ -18,6 +18,7 @@ import { rm } from "node:fs/promises"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { freeggAccessExpiresAt } from "./freegg-session.mjs"
 
 const activeBrowsers = new Set()
 process.once("exit", () => {
@@ -958,7 +959,7 @@ export async function captureFreeggSession(
   return {
     access: bundle.access_token,
     refresh: rotated,
-    expires: Number(bundle.session.expires_at) * 1000,
+    expires: freeggAccessExpiresAt(bundle),
     user: bundle.user ?? null,
   }
 }

@@ -27,7 +27,7 @@ function freeggBundle(state) {
   return {
     access_token: ACCESS_TOKEN,
     token_type: 'Bearer',
-    access_expires_at: Math.floor(Date.now() / 1000) + 900,
+    access_expires_at: state.accessExpiresAt ?? Math.floor(Date.now() / 1000) + 900,
     session: {
       sid: SESSION_ID,
       current: true,
@@ -56,6 +56,7 @@ async function fixture(t, initial = {}) {
     accountId: 51,
     refreshAccepted: true,
     refreshAcceptedOnce: false,
+    expiredAccessTokens: [],
     ...initial,
   };
   const server = createServer(async (request, response) => {
@@ -76,6 +77,9 @@ async function fixture(t, initial = {}) {
       return response.end();
     }
     if (path === '/api/user/self') {
+      if (state.expiredAccessTokens.includes(request.headers.authorization?.slice(7))) {
+        return reply(response, { success: false, code: 'AUTH_TOKEN_EXPIRED' }, 401);
+      }
       if (state.selfStatusCode) return reply(response, { success: false }, state.selfStatusCode);
       if (state.selfMalformed) return reply(response, { success: true, data: {} });
       return reply(response, {
@@ -89,6 +93,10 @@ async function fixture(t, initial = {}) {
       state.refreshFingerprints = state.refreshFingerprints ?? [];
       state.refreshFingerprints.push({ originator: request.headers.originator,
         windowId: request.headers['x-codex-window-id'], sessionId: request.headers['session-id'] });
+      if (state.refreshStatusCode) {
+        const errorResponse = { success: false, ...(state.refreshErrorCode ? { code: state.refreshErrorCode } : {}) };
+        return reply(response, errorResponse, state.refreshStatusCode);
+      }
       if (!state.refreshAccepted || (state.refreshAcceptedOnce && state.refreshCalls > 0)) {
         return reply(response, { success: false, code: 'AUTH_SESSION_MISMATCH', message: 'Conflict' }, 409);
       }
@@ -338,7 +346,7 @@ test('FreeGG does not report a claimed check-in from a balance increase alone', 
   assert.equal(saved.body.type, 'oauth');
   assert.equal(saved.body.refresh, NEXT_REFRESH_COOKIE);
   assert.equal(saved.body.access, ACCESS_TOKEN);
-  assert.equal(saved.body.expires, f.state.lastBundle.session.expires_at * 1000);
+  assert.equal(saved.body.expires, f.state.lastBundle.access_expires_at * 1000);
   assert.equal(saved.body.metadata.lastQuota, 4000000);
   assert.equal(f.state.requests.some(request => request.path === '/api/user/checkin'), false);
 });
@@ -373,9 +381,125 @@ test('FreeGG GitHub login rotates the session cookie and reports live balance', 
   assert.equal(saved.body.type, 'oauth');
   assert.equal(saved.body.refresh, NEXT_REFRESH_COOKIE);
   assert.equal(saved.body.access, ACCESS_TOKEN);
-  assert.equal(saved.body.expires, f.state.lastBundle.session.expires_at * 1000);
+  assert.equal(saved.body.expires, f.state.lastBundle.access_expires_at * 1000);
   assert.equal(saved.body.metadata.lastQuota, 3750000);
   assert.equal(f.state.refreshUserAgents?.length, 1);
+});
+
+test('FreeGG uses the existing unexpired access token instead of rotating a fresh GitHub session', async t => {
+  const f = await fixture(t, { checkinEnabled: true, checkedInToday: true });
+  const auth = {
+    type: 'oauth', refresh: REFRESH_COOKIE, access: ACCESS_TOKEN,
+    expires: Date.now() + 30 * 24 * 3600_000,
+    metadata: { externalId: '51', modelKey: API_KEY },
+  };
+  f.state.latestAuth = auth;
+
+  const wallet = await f.plugin.auth.usage(async () => auth);
+
+  assert.equal(wallet.balance, '15.00 USD');
+  assert.equal(wallet.windows.find(window => window.name === '每日签到').display, '今日已签到');
+  assert.equal(f.state.requests.find(request => request.path === '/api/user/self').authorization, `Bearer ${ACCESS_TOKEN}`);
+  assert.equal(f.state.refreshCalls ?? 0, 0);
+  assert.equal(f.saved.length, 0);
+});
+
+test('FreeGG refreshes only after the site rejects an expired access token', async t => {
+  const expiredAccess = 'expired-' + 'x'.repeat(32);
+  const f = await fixture(t, { expiredAccessTokens: [expiredAccess] });
+  const auth = {
+    type: 'oauth', refresh: REFRESH_COOKIE, access: expiredAccess,
+    expires: Date.now() + 30 * 24 * 3600_000,
+    metadata: { externalId: '51', modelKey: API_KEY },
+  };
+  f.state.latestAuth = auth;
+
+  const wallet = await f.plugin.auth.usage(async () => auth);
+
+  assert.equal(wallet.balance, '15.00 USD');
+  assert.equal(f.state.requests.filter(request => request.path === '/api/user/self').length, 2);
+  assert.equal(f.state.refreshCalls, 1);
+  assert.equal(f.saved.at(-1).body.refresh, NEXT_REFRESH_COOKIE);
+  assert.equal(f.saved.at(-1).body.expires, f.state.lastBundle.access_expires_at * 1000);
+});
+
+test('FreeGG keeps a rotated refresh cookie when the returned access token is already expired', async t => {
+  for (const method of ['usage', 'checkin']) {
+    const f = await fixture(t, {
+      accessExpiresAt: Math.floor(Date.now() / 1000) - 60,
+      expiredAccessTokens: [ACCESS_TOKEN],
+    });
+    const auth = {
+      type: 'oauth', refresh: REFRESH_COOKIE, access: ACCESS_TOKEN,
+      expires: Date.now() + 30 * 24 * 3600_000,
+      metadata: { externalId: '51', modelKey: API_KEY },
+    };
+    f.state.latestAuth = auth;
+
+    const result = await f.plugin.auth[method](async () => auth).catch(error => error);
+
+    assert.equal(f.saved.length, 1);
+    assert.equal(f.saved[0].body.refresh, NEXT_REFRESH_COOKIE);
+    assert.equal(f.saved[0].body.access, ACCESS_TOKEN);
+    assert.equal(f.saved[0].body.metadata.externalId, '51');
+    assert.doesNotMatch(result.error ?? result.message, /登录会话已过期|重新用 GitHub 登录/);
+    assert.equal(result.signIn, undefined);
+  }
+});
+
+test('FreeGG check-in reads with the current access token and does not spend its refresh cookie', async t => {
+  const f = await fixture(t, { checkinEnabled: true, checkedInToday: true });
+  const auth = {
+    type: 'oauth', access: ACCESS_TOKEN,
+    expires: Date.now() + 30 * 24 * 3600_000,
+    metadata: { externalId: '51' },
+  };
+
+  assert.deepEqual(await f.plugin.auth.checkin(async () => auth), { outcome: 'done', message: '今日已签到' });
+  assert.equal(f.state.refreshCalls ?? 0, 0);
+  assert.equal(f.saved.length, 0);
+});
+
+test('FreeGG exposes one-use rotating refresh sessions without background keepalive', async t => {
+  const f = await fixture(t);
+  assert.equal(f.plugin.auth.rotating, true);
+  assert.equal(f.plugin.auth.keepAlive, false);
+  assert.equal(f.plugin.auth.refreshLead, 60_000);
+});
+
+test('FreeGG rejects refresh conflicts and origin errors without calling a fresh login expired', async t => {
+  for (const [refreshStatusCode, refreshErrorCode, expectedCode] of [
+    [409, 'AUTH_REFRESH_RACE', 'refresh_conflict'],
+    [409, 'AUTH_SESSION_MISMATCH', 'refresh_conflict'],
+    [403, 'AUTH_ORIGIN_FORBIDDEN', 'needs_attention'],
+    [401, undefined, 'error'],
+  ]) {
+    const f = await fixture(t, { refreshStatusCode, refreshErrorCode });
+    const auth = { type: 'oauth', refresh: REFRESH_COOKIE };
+    f.state.latestAuth = auth;
+    await assert.rejects(f.plugin.auth.checkin(async () => auth), error => {
+      assert.equal(error.code, expectedCode);
+      assert.equal(error.signIn, undefined);
+      assert.doesNotMatch(error.message, /已过期/);
+      return true;
+    });
+    assert.equal(f.saved.length, 0);
+    assert.equal(f.state.refreshUserAgents.length, 1);
+  }
+});
+
+test('FreeGG keeps a fresh account when a profile query fails instead of rotating or logging it out', async t => {
+  const f = await fixture(t, { selfStatusCode: 503 });
+  const auth = {
+    type: 'oauth', refresh: REFRESH_COOKIE, access: ACCESS_TOKEN, expires: Date.now() + 3600_000,
+    metadata: { externalId: '51' },
+  };
+  f.state.latestAuth = auth;
+  const wallet = await f.plugin.auth.usage(async () => auth);
+  assert.ok(wallet.error);
+  assert.doesNotMatch(wallet.error, /已过期/);
+  assert.equal(f.state.refreshCalls ?? 0, 0);
+  assert.equal(f.saved.length, 0);
 });
 
 test('FreeGG standard check-in disabled shows that automatic allowance status is unknown', async t => {
@@ -559,7 +683,7 @@ test('FreeGG GitHub check-in without a session cookie is ineligible and never ca
 });
 
 test('FreeGG session expiry surfaces as expired and keeps the old cookie', async t => {
-  const f = await fixture(t, { refreshAccepted: false });
+  const f = await fixture(t, { refreshStatusCode: 401, refreshErrorCode: 'AUTH_SESSION_REVOKED' });
   const oauthAuth = { type: 'oauth', refresh: REFRESH_COOKIE, expires: Date.now() + 3600_000 };
   f.state.latestAuth = oauthAuth;
   await assert.rejects(
