@@ -154,6 +154,8 @@ FreeGG 地址可单独设置为 `sites.freegg` 的 `panelBaseUrl`、`apiBaseUrl`
 
 需要 Node.js 22+。运行时没有新增第三方依赖。
 
+仓库内的 [`magpie-provider-integration` Skill](.agents/skills/magpie-provider-integration/SKILL.md) 记录本项目新增供应商时的宿主契约、登录、模型、余额、签到和验收要求。在支持 Codex Skills 的工具中可用 `$magpie-provider-integration` 调用。
+
 ```sh
 npm test
 npm run package:magpie
