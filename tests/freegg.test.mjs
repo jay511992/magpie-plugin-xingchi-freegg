@@ -48,6 +48,12 @@ async function fixture(t, initial = {}) {
     quota: 3750000,
     quotaAfterAllowance: 3750000 + 250000,
     allowance: false,
+    checkinEnabled: false,
+    checkedInToday: undefined,
+    checkinStatusFails: false,
+    statusEndpointFails: false,
+    selfMalformed: false,
+    accountId: 51,
     refreshAccepted: true,
     refreshAcceptedOnce: false,
     ...initial,
@@ -69,10 +75,14 @@ async function fixture(t, initial = {}) {
       response.writeHead(302, { location: state.redirect });
       return response.end();
     }
-    if (path === '/api/user/self') return reply(response, {
-      success: true,
-      data: { id: 51, username: 'freegg-fixture', quota: state.allowance ? state.quotaAfterAllowance : state.quota },
-    });
+    if (path === '/api/user/self') {
+      if (state.selfStatusCode) return reply(response, { success: false }, state.selfStatusCode);
+      if (state.selfMalformed) return reply(response, { success: true, data: {} });
+      return reply(response, {
+        success: true,
+        data: { id: state.accountId, username: 'freegg-fixture', quota: state.allowance ? state.quotaAfterAllowance : state.quota },
+      });
+    }
     if (path === '/api/user/auth/refresh') {
       state.refreshUserAgents = state.refreshUserAgents ?? [];
       state.refreshUserAgents.push(request.headers['user-agent']);
@@ -90,9 +100,23 @@ async function fixture(t, initial = {}) {
         `new_api_refresh=${NEXT_REFRESH_COOKIE}; Path=/api/user/auth; HttpOnly; SameSite=Strict`);
       return reply(response, { success: true, data: bundle });
     }
-    if (path === '/api/status') return reply(response, {
-      success: true, data: { checkin_enabled: false, quota_per_unit: 250000 },
-    });
+    if (path === '/api/status') {
+      if (state.statusEndpointFails) return reply(response, { success: false }, 503);
+      return reply(response, {
+        success: true, data: { checkin_enabled: state.checkinEnabled, quota_per_unit: 250000 },
+      });
+    }
+    if (path === '/api/user/checkin' && request.method === 'GET') {
+      state.onCheckinRequest?.();
+      if (state.checkinStatusFails) return reply(response, { success: false }, 503);
+      return reply(response, {
+        success: true,
+        data: {
+          enabled: state.checkinEnabled,
+          stats: state.checkedInToday === undefined ? {} : { checked_in_today: state.checkedInToday },
+        },
+      });
+    }
     if (path === '/api/token/' && request.method === 'GET') {
       const tokens = state.tokens ?? [{
         id: 7, status: 1, key: 'sk-' + 'x'.repeat(40), unlimited_quota: true,
@@ -290,7 +314,7 @@ test('FreeGG cannot send a model key to panel paths or reuse a removed account k
   assert.equal(f.state.requests.length, 0);
 });
 
-test('FreeGG GitHub session check-in refreshes once and reports the allowance credit', async t => {
+test('FreeGG does not report a claimed check-in from a balance increase alone', async t => {
   const f = await fixture(t, { allowance: true });
   assert.ok(f.plugin, 'FreeGG provider export is required');
   const oauthAuth = {
@@ -302,8 +326,8 @@ test('FreeGG GitHub session check-in refreshes once and reports the allowance cr
   };
   f.state.latestAuth = oauthAuth;
   const result = await f.plugin.auth.checkin(async () => oauthAuth);
-  assert.equal(result.outcome, 'claimed');
-  assert.equal(result.credit, 1);
+  assert.equal(result.outcome, 'inactive');
+  assert.equal(result.message, '标准签到未开放；每日自动补贴状态无法确认');
   assert.equal(f.state.refreshUserAgents?.length, 1);
   assert.ok(String(f.state.refreshUserAgents[0]).startsWith('codex_cli_rs/'));
   const fp = f.state.refreshFingerprints[0];
@@ -316,14 +340,20 @@ test('FreeGG GitHub session check-in refreshes once and reports the allowance cr
   assert.equal(saved.body.access, ACCESS_TOKEN);
   assert.equal(saved.body.expires, f.state.lastBundle.session.expires_at * 1000);
   assert.equal(saved.body.metadata.lastQuota, 4000000);
+  assert.equal(f.state.requests.some(request => request.path === '/api/user/checkin'), false);
 });
 
-test('FreeGG reports done without credit when the allowance was already granted today', async t => {
+test('FreeGG marks standard check-in inactive when FreeGG exposes no check-in receipt', async t => {
   const f = await fixture(t, { allowance: false });
-  const oauthAuth = { type: 'oauth', refresh: REFRESH_COOKIE, expires: Date.now() + 3600_000 };
+  const oauthAuth = {
+    type: 'oauth', refresh: REFRESH_COOKIE, expires: Date.now() + 3600_000,
+    metadata: { lastQuota: 3750000 },
+  };
   f.state.latestAuth = oauthAuth;
   const result = await f.plugin.auth.checkin(async () => oauthAuth);
-  assert.equal(result.outcome, 'done');
+  assert.equal(result.outcome, 'inactive');
+  assert.equal(result.message, '标准签到未开放；每日自动补贴状态无法确认');
+  assert.equal(f.state.requests.some(request => request.path === '/api/user/checkin'), false);
   assert.equal(f.state.refreshUserAgents?.length, 1);
 });
 
@@ -346,6 +376,179 @@ test('FreeGG GitHub login rotates the session cookie and reports live balance', 
   assert.equal(saved.body.expires, f.state.lastBundle.session.expires_at * 1000);
   assert.equal(saved.body.metadata.lastQuota, 3750000);
   assert.equal(f.state.refreshUserAgents?.length, 1);
+});
+
+test('FreeGG standard check-in disabled shows that automatic allowance status is unknown', async t => {
+  const f = await fixture(t, { allowance: true });
+  const oauthAuth = {
+    type: 'oauth', refresh: REFRESH_COOKIE, expires: Date.now() + 3600_000,
+    metadata: { externalId: '51', lastQuota: 3750000 },
+  };
+  f.state.latestAuth = oauthAuth;
+
+  const first = await f.plugin.auth.usage(async () => oauthAuth);
+  const allowance = first.windows.find(window => window.name === '每日签到');
+  assert.equal(allowance.display, '标准签到未开放；每日自动补贴状态无法确认');
+
+  f.state.latestAuth = f.saved[0].body;
+  f.state.quota = f.state.quotaAfterAllowance;
+  f.state.allowance = false;
+  const secondRefresh = await f.plugin.auth.usage(async () => f.state.latestAuth);
+  assert.equal(secondRefresh.windows.find(window => window.name === '每日签到').display,
+    '标准签到未开放；每日自动补贴状态无法确认');
+  assert.equal(f.state.requests.some(request => request.path === '/api/user/checkin'), false);
+});
+
+test('FreeGG displays the standard check-in status returned by the site', async t => {
+  for (const [checkedInToday, expected] of [[true, '今日已签到'], [false, '今日未签到，请在 FreeGG 网站完成签到']]) {
+    const f = await fixture(t, { checkinEnabled: true, checkedInToday });
+    const oauthAuth = {
+      type: 'oauth', refresh: REFRESH_COOKIE, expires: Date.now() + 3600_000,
+      metadata: { externalId: '51', lastQuota: 3750000 },
+    };
+    f.state.latestAuth = oauthAuth;
+
+    const wallet = await f.plugin.auth.usage(async () => oauthAuth);
+    assert.equal(wallet.windows.find(window => window.name === '每日签到').display, expected);
+    const checkinRequest = f.state.requests.find(request => request.path === '/api/user/checkin');
+    assert.equal(checkinRequest.method, 'GET');
+    assert.equal(checkinRequest.authorization, `Bearer ${ACCESS_TOKEN}`);
+    assert.equal(f.state.requests.some(request => request.path === '/api/user/checkin' && request.method === 'POST'), false);
+  }
+});
+
+test('FreeGG shows unknown when check-in status cannot be confirmed but keeps the balance', async t => {
+  for (const state of [
+    { checkinEnabled: true, checkedInToday: undefined },
+    { checkinEnabled: true, checkedInToday: 'false' },
+    { checkinEnabled: true, checkedInToday: 1 },
+    { checkinEnabled: 'true', checkedInToday: true },
+    { checkinEnabled: true, checkedInToday: true, checkinStatusFails: true },
+  ]) {
+    const f = await fixture(t, state);
+    const oauthAuth = {
+      type: 'oauth', refresh: REFRESH_COOKIE, expires: Date.now() + 3600_000,
+      metadata: { externalId: '51', lastQuota: 3750000 },
+    };
+    f.state.latestAuth = oauthAuth;
+
+    const wallet = await f.plugin.auth.usage(async () => oauthAuth);
+    assert.equal(wallet.balance, '15.00 USD');
+    assert.equal(wallet.windows.find(window => window.name === '每日签到').display, '无法确认今天是否已签到，请在 FreeGG 网站核对');
+    assert.equal(f.saved.at(-1).body.refresh, NEXT_REFRESH_COOKIE);
+  }
+});
+
+test('FreeGG manual-token balance displays the standard check-in status', async t => {
+  const f = await fixture(t, { checkinEnabled: true, checkedInToday: true });
+  const auth = await f.plugin.auth.methods.find(method => method.id === 'session').authorize({ accessToken: TOKEN });
+  const wallet = await f.plugin.auth.usage(async () => auth);
+  assert.equal(wallet.windows.find(window => window.name === '每日签到').display, '今日已签到');
+});
+
+test('FreeGG read-only token check-in reports site status without refreshing or submitting', async t => {
+  const f = await fixture(t, { checkinEnabled: true, checkedInToday: true });
+  const auth = await f.plugin.auth.methods.find(method => method.id === 'session').authorize({ accessToken: TOKEN });
+  const result = await f.plugin.auth.checkin(async () => auth);
+  assert.deepEqual(result, { outcome: 'done', message: '今日已签到' });
+  assert.equal(f.state.refreshCalls ?? 0, 0);
+  assert.equal(f.state.requests.filter(request => request.path === '/api/user/checkin').length, 1);
+  assert.equal(f.state.requests.some(request => request.path === '/api/user/checkin' && request.method !== 'GET'), false);
+});
+
+test('FreeGG check-in hook reports the same explicit site state without submitting check-in', async t => {
+  for (const [state, outcome, message] of [
+    [{ checkinEnabled: true, checkedInToday: true }, 'done', '今日已签到'],
+    [{ checkinEnabled: true, checkedInToday: false }, 'action_required', '今日未签到，请在 FreeGG 网站完成签到'],
+    [{ checkinEnabled: true }, 'action_required', '无法确认今天是否已签到，请在 FreeGG 网站核对'],
+    [{ checkinEnabled: true, checkinStatusFails: true }, 'action_required', '无法确认今天是否已签到，请在 FreeGG 网站核对'],
+    [{ statusEndpointFails: true }, 'action_required', '无法确认今天是否已签到，请在 FreeGG 网站核对'],
+  ]) {
+    const f = await fixture(t, state);
+    const auth = { type: 'oauth', refresh: REFRESH_COOKIE, metadata: { externalId: '51' } };
+    f.state.latestAuth = auth;
+    assert.deepEqual(await f.plugin.auth.checkin(async () => auth), { outcome, message });
+    assert.equal(f.state.requests.some(request => request.path === '/api/user/checkin' && request.method !== 'GET'), false);
+  }
+});
+
+test('FreeGG model-only accounts do not query panel balance or check-in', async t => {
+  const f = await fixture(t);
+  const auth = { type: 'api', key: API_KEY };
+  const wallet = await f.plugin.auth.usage(async () => auth);
+  assert.match(wallet.windows.find(window => window.name === '每日签到').display, /模型 Key 无法查询签到/);
+  assert.equal((await f.plugin.auth.checkin(async () => auth)).outcome, 'inactive');
+  assert.equal(f.state.requests.length, 0);
+  assert.equal(f.state.refreshCalls ?? 0, 0);
+});
+
+test('FreeGG rejects an account replacement before querying or saving another account', async t => {
+  for (const method of ['usage', 'checkin']) {
+    const f = await fixture(t);
+    const auth = { type: 'oauth', refresh: REFRESH_COOKIE, accountId: '51' };
+    f.state.latestAuth = { ...auth, accountId: '52' };
+    const result = await f.plugin.auth[method](async () => auth).catch(error => error);
+    assert.match(result.error ?? result.message, /账号在操作期间已更换/);
+    assert.equal(result.signIn, undefined);
+    assert.equal(f.saved.length, 0);
+    assert.equal(f.state.requests.length, 0);
+    assert.equal(f.state.refreshCalls ?? 0, 0);
+  }
+});
+
+test('FreeGG refuses a profile for another account without persisting or reading check-in', async t => {
+  for (const method of ['usage', 'checkin']) {
+    const f = await fixture(t, { accountId: 52, checkinEnabled: true });
+    const auth = { type: 'oauth', refresh: REFRESH_COOKIE, metadata: { externalId: '51' } };
+    f.state.latestAuth = auth;
+    const result = await f.plugin.auth[method](async () => auth).catch(error => error);
+    assert.match(result.error ?? result.message, /另一个账号/);
+    assert.equal(f.saved.length, 0);
+    assert.equal(f.state.requests.some(request => request.path === '/api/user/checkin'), false);
+  }
+});
+
+test('FreeGG preserves rotated credentials when the profile request temporarily fails', async t => {
+  for (const method of ['usage', 'checkin']) {
+    const f = await fixture(t, { selfStatusCode: 503, checkinEnabled: true });
+    const auth = { type: 'oauth', refresh: REFRESH_COOKIE, metadata: { externalId: '51', modelKey: API_KEY } };
+    f.state.latestAuth = auth;
+    const result = await f.plugin.auth[method](async () => auth).catch(error => error);
+    assert.ok(result.error ?? result.message);
+    assert.equal(result.balance, undefined);
+    assert.equal(f.saved.length, 1);
+    assert.equal(f.saved[0].body.refresh, NEXT_REFRESH_COOKIE);
+    assert.equal(f.saved[0].body.access, ACCESS_TOKEN);
+    assert.equal(f.saved[0].body.metadata.modelKey, API_KEY);
+    assert.equal(f.state.requests.some(request => request.path === '/api/user/checkin'), false);
+  }
+});
+
+test('FreeGG preserves rotated credentials when the profile response has no valid account id', async t => {
+  for (const method of ['usage', 'checkin']) {
+    const f = await fixture(t, { selfMalformed: true, checkinEnabled: true });
+    const auth = { type: 'oauth', refresh: REFRESH_COOKIE, metadata: { externalId: '51', modelKey: API_KEY } };
+    f.state.latestAuth = auth;
+    const result = await f.plugin.auth[method](async () => auth).catch(error => error);
+    assert.match(result.error ?? result.message, /有效的账号 ID/);
+    assert.equal(f.saved.length, 1);
+    assert.equal(f.saved[0].body.refresh, NEXT_REFRESH_COOKIE);
+    assert.equal(f.saved[0].body.access, ACCESS_TOKEN);
+    assert.equal(f.saved[0].body.metadata.modelKey, API_KEY);
+    assert.equal(f.state.requests.some(request => request.path === '/api/user/checkin'), false);
+  }
+});
+
+test('FreeGG preserves cancellation instead of reporting an unknown check-in state', async t => {
+  for (const method of ['usage', 'checkin']) {
+    const controller = new AbortController();
+    const f = await fixture(t, { checkinEnabled: true, onCheckinRequest: () => controller.abort() });
+    const auth = { type: 'oauth', refresh: REFRESH_COOKIE, metadata: { externalId: '51' } };
+    f.state.latestAuth = auth;
+    const result = await f.plugin.auth[method](async () => auth, undefined, { signal: controller.signal }).catch(error => error);
+    assert.equal(result.error ?? result.message, '操作已取消');
+    assert.equal(f.saved.at(-1).body.refresh, NEXT_REFRESH_COOKIE);
+  }
 });
 
 test('FreeGG GitHub check-in without a session cookie is ineligible and never calls refresh', async t => {

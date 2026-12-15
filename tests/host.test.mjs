@@ -56,6 +56,36 @@ async function hostFixture(t, executable) {
         response.end(JSON.stringify(value));
       };
       const panel = data => json({ code: 0, data });
+      if (source === 'https://freegg.app' && state.freegg) {
+        const site = state.freegg;
+        const success = data => json({ success: true, data });
+        if (path === '/api/user/auth/refresh' && request.method === 'POST') {
+          assert.equal(request.headers.origin, source);
+          assert.equal(request.headers.cookie, `new_api_refresh=${site.refresh}`);
+          assert.equal(request.headers.authorization, undefined);
+          // Invalidate the previous pair on every refresh, including across host restarts.
+          state.refreshPosts++;
+          site.refresh = `${nextRefresh}-${state.refreshPosts}`;
+          site.access = `${renewed}-${state.refreshPosts}`;
+          response.setHeader('set-cookie', `new_api_refresh=${site.refresh}; Path=/api/user/auth; HttpOnly; Secure`);
+          return success({ access_token: site.access, session: { expires_at: Math.floor(Date.now() / 1000) + 86400 } });
+        }
+        assert.equal(request.method, 'GET');
+        assert.equal(request.headers.cookie, undefined);
+        if (path === '/api/status') {
+          assert.equal(request.headers.authorization, undefined);
+          return success({ checkin_enabled: site.enabled, quota_per_unit: 250000 });
+        }
+        assert.equal(request.headers.authorization, `Bearer ${site.access}`);
+        // Magpie builds provider info before usage/checkin. This account has no model keys.
+        if (path === '/api/token/') return success({ items: [], total: 0 });
+        if (path === '/api/user/self') return success({ id: 51, username: 'freegg-fixture', quota: 3750000 });
+        if (path === '/api/user/checkin') {
+          if (site.checkinError) return json({ success: false }, 503);
+          return success({ enabled: true, stats: { checked_in_today: site.checked } });
+        }
+        return json({ error: 'Unexpected FreeGG fixture endpoint' }, 404);
+      }
       if (source === 'https://api.12zx.net') {
         const user = { id: 12, username: 'twelve-fixture', quota: 3750000 };
         const success = data => json({ success: true, data });
@@ -316,6 +346,63 @@ test('JarvisAI OAuth renews, shows balance and checks in once across a Magpie re
   assert.equal(state.claimPosts, 1);
   assert.equal(state.refreshPosts, 1);
   assert.ok(traffic.every(request => request.source === 'https://jarvisai.to'));
+});
+
+test('FreeGG shows read-only check-in status beside the balance and reloads it after a Magpie restart', { timeout: 60000 }, async t => {
+  const executable = await runtime();
+  if (!executable) return t.skip('Set MAGPIE_HOST and MAGPIE_BUN to run the installed Magpie host');
+  const { launch, traffic, token, refresh, state, authPath } = await hostFixture(t, executable);
+  const account = { provider: 'freegg', account: 'freegg#web' };
+  const site = { enabled: false, refresh, access: token(1) };
+  state.freegg = site;
+  await writeFile(authPath, JSON.stringify({
+    [account.account]: {
+      type: 'oauth', accountId: '51', access: site.access, refresh, expires: Date.now() + 3600000,
+      metadata: { externalId: '51', lastQuota: 3500000 },
+    },
+  }));
+
+  const verify = async (host, outcome, display) => {
+    const start = traffic.length;
+    const wallet = await host.rpc('usage', account);
+    assert.equal(wallet.error, '');
+    assert.equal(wallet.balance, '15.00 USD');
+    assert.equal(wallet.windows.find(window => window.name === '账户余额')?.balance, 15);
+    const daily = wallet.windows.find(window => window.name === '每日签到');
+    assert.equal(daily?.aside, true);
+    assert.match(daily.display, display);
+    const checkin = await host.rpc('checkin', account);
+    assert.equal(checkin.outcome, outcome, checkin.message);
+    assert.equal(checkin.message, daily.display);
+    assert.equal(checkin.credit, 0);
+    const reads = traffic.slice(start).filter(request => request.path === '/api/user/checkin');
+    assert.deepEqual(reads.map(request => request.method), site.enabled ? ['GET', 'GET'] : []);
+  };
+
+  const host = await launch();
+  await verify(host, 'inactive', /^标准签到未开放；每日自动补贴状态无法确认$/);
+  site.enabled = true;
+  site.checked = true;
+  await verify(host, 'done', /^今日已签到$/);
+  await host.stop();
+  const saved = JSON.parse(await readFile(authPath, 'utf8'))[account.account];
+  assert.notEqual(saved.refresh, refresh);
+  assert.equal(saved.refresh, site.refresh);
+  assert.equal(saved.access, site.access);
+  assert.equal(saved.metadata.externalId, '51');
+  assert.ok(saved.expires > Date.now());
+
+  site.checked = false;
+  const restarted = await launch();
+  await verify(restarted, 'action_required', /^今日未签到.*网站完成签到/);
+  delete site.checked;
+  await verify(restarted, 'action_required', /^无法确认/);
+  site.checkinError = true;
+  await verify(restarted, 'action_required', /^无法确认/);
+  assert.ok(traffic.every(request => request.source === 'https://freegg.app'));
+  assert.deepEqual([...new Set(traffic.map(({ method, path }) => `${method} ${path}`))].sort(), [
+    'GET /api/status', 'GET /api/token/', 'GET /api/user/checkin', 'GET /api/user/self', 'POST /api/user/auth/refresh',
+  ]);
 });
 
 test('12ZX registers model and balance support, renews once and keeps check-in across restart', { timeout: 60000 }, async t => {
