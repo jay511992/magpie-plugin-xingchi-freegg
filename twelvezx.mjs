@@ -82,7 +82,7 @@ export async function createTwelveZXPlugin(
   input = {}, options = {}, { fetchImpl = fetch, browserLogin, captureLogin } = {},
 ) {
   const userAgent = resolveBlindUserAgent(options?.userAgent);
-  const modelApi = createTwelveZXModels({ fetchImpl, userAgent });
+  const modelApi = createTwelveZXModels({ fetchImpl, userAgent, contextWindow: options?.twelvezxContext });
   const directory = String(input?.directory ?? input?.worktree ?? '').trim();
   const checkinDirectory = directory ? join(directory, 'twelvezx-checkins') : '';
   const attemptedDays = new Set();

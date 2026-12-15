@@ -6,9 +6,10 @@ const BASE = 'https://api.12zx.net/v1';
 const KEY = 'fixture-12zx-model';
 const WEB = { type: 'oauth', access: 'fixture-web-only', refresh: 'fixture-refresh-only' };
 
-function fixture(respond = () => Response.json({ data: [{ id: 'gpt-6.1-sol' }] })) {
+function fixture(respond = () => Response.json({ data: [{ id: 'gpt-6.1-sol' }] }), options = {}) {
   const requests = [];
   const api = createTwelveZXModels({
+    ...options,
     userAgent: 'fixture/1.0',
     async fetchImpl(request) {
       requests.push(request);
@@ -63,14 +64,14 @@ test('12ZX never treats a website access or refresh token as a model key', async
   assert.equal(requests.length, 0);
 });
 
-test('12ZX paired accounts use the dynamic catalog and only advertise relevant reasoning levels', async () => {
+test('12ZX keeps upstream limits with the site-wide override disabled and only advertises relevant reasoning levels', async () => {
   const { models, requests } = fixture(() => Response.json({ data: [
     null, { id: ' ' }, { id: 12 }, { id: 'x'.repeat(257) },
     { id: 'gpt-6.1-sol', context_length: 512000, max_output_tokens: 64000 },
     { id: 'gpt-6.3-astra', display_name: 'Astra', supports_tools: true },
     { id: 'gpt-6.3-astra-preview', context_window: 4096, output_limit: 8192 },
     { id: 'other' }, { id: 'other' },
-  ] }));
+  ] }), { contextWindow: 0 });
   const auth = { ...WEB, metadata: { modelKey: KEY } };
   const catalog = await models({}, { auth });
   assert.equal(requests.length, 1);
@@ -90,6 +91,62 @@ test('12ZX paired accounts use the dynamic catalog and only advertise relevant r
   assert.deepEqual(catalog.other.variants, {});
   assert.deepEqual(catalog.other.limit, { context: 128000, output: 32768 });
   assert.equal(catalog.other.tool_call, false);
+});
+
+test('12ZX applies 400k to every model by default, including newly discovered models', async () => {
+  const rows = [
+    { id: 'gpt-6.1-sol', context_length: 1050000, max_output_tokens: 128000 },
+    { id: 'gpt-6.3-astra', context_window: 128000 },
+    { id: 'other' },
+  ];
+  const { models, requests } = fixture(() => Response.json({ data: rows }));
+  const auth = { key: KEY };
+  const first = await models({}, { auth });
+  assert.deepEqual(Object.values(first).map(model => model.limit.context), [400000, 400000, 400000]);
+  assert.equal(first['gpt-6.1-sol'].limit.output, 128000);
+  assert.equal(first.other.limit.output, 32768);
+
+  rows.push({ id: 'new-model', context_length: 8192, max_output_tokens: 500000 });
+  const refreshed = await models({}, { auth, refresh: true });
+  assert.deepEqual(Object.values(refreshed).map(model => model.limit.context), [400000, 400000, 400000, 400000]);
+  assert.equal(refreshed['new-model'].limit.output, 400000);
+  assert.equal(requests.length, 2);
+  assert.ok(requests.every(request => request.method === 'GET' && request.url === `${BASE}/models`));
+});
+
+test('12ZX accepts one numeric site-wide context setting and clamps output to it', async () => {
+  for (const contextWindow of [600000, '600000']) {
+    const { models } = fixture(() => Response.json({ data: [
+      { id: 'one', context_length: 128000, max_output_tokens: 700000 },
+      { id: 'two', context_window: 1000000, output_limit: 64000 },
+      { id: 'three' },
+    ] }), { contextWindow });
+    const catalog = await models({}, { auth: { ...WEB, metadata: { modelKey: KEY } } });
+    assert.deepEqual(Object.values(catalog).map(model => model.limit.context), [600000, 600000, 600000]);
+    assert.deepEqual(Object.values(catalog).map(model => model.limit.output), [600000, 64000, 32768]);
+  }
+});
+
+test('12ZX validates the context option before any provider request', () => {
+  for (const contextWindow of [null, true, -1, 1.5, Infinity, Number.MAX_SAFE_INTEGER + 1, '', '400k', {}, []]) {
+    assert.throws(() => fixture(undefined, { contextWindow }), /twelvezxContext/);
+  }
+});
+
+test('12ZX disabling the override uses valid upstream fields before the original fallback', async () => {
+  for (const contextWindow of [0, '0']) {
+    const { models } = fixture(() => Response.json({ data: [
+      { id: 'one', context_length: 0, context_window: 64000, max_output_tokens: 128000 },
+      { id: 'two', context_length: 'bad', context_window: '512000', output_limit: 64000 },
+      { id: 'three', context_length: -1, context_window: null },
+    ] }), { contextWindow });
+    const catalog = await models({}, { auth: { key: KEY } });
+    assert.deepEqual(Object.values(catalog).map(model => model.limit), [
+      { context: 64000, output: 64000 },
+      { context: 512000, output: 64000 },
+      { context: 128000, output: 32768 },
+    ]);
+  }
 });
 
 test('12ZX catalog login reports empty, malformed, denied and unavailable catalogs without echoing upstream secrets', async () => {

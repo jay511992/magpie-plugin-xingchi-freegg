@@ -22,8 +22,17 @@ function positiveInteger(value, fallback) {
   return Number.isSafeInteger(number) && number > 0 ? number : fallback;
 }
 
-function modelEntry(id, row) {
-  const context = positiveInteger(row.context_length ?? row.context_window, 128000);
+function configuredContextWindow(value) {
+  const context = typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value) : value;
+  if (!Number.isSafeInteger(context) || context < 0) {
+    throw new Error('twelvezxContext 请填写非负整数 tokens（例如 400000），0 表示使用站点目录规格');
+  }
+  return context;
+}
+
+function modelEntry(id, row, contextWindow) {
+  // This is a user-selected catalog override, not a claim about upstream capacity.
+  const context = contextWindow || positiveInteger(row.context_length, positiveInteger(row.context_window, 128000));
   const output = Math.min(context, positiveInteger(row.max_output_tokens ?? row.output_limit, 32768));
   const gpt6 = /^gpt-6(?:[.-]|$)/i.test(id);
   const reasoning = (row.supports_reasoning ?? row.reasoning ?? gpt6) === true;
@@ -45,7 +54,8 @@ function modelEntry(id, row) {
   };
 }
 
-export function createTwelveZXModels({ fetchImpl = fetch, userAgent } = {}) {
+export function createTwelveZXModels({ fetchImpl = fetch, userAgent, contextWindow = 400000 } = {}) {
+  const context = configuredContextWindow(contextWindow);
   async function readModels(key, signal) {
     if (signal?.aborted) throw new Error('12ZX 模型目录请求已取消');
     const timeout = AbortSignal.timeout(25_000);
@@ -72,7 +82,7 @@ export function createTwelveZXModels({ fetchImpl = fetch, userAgent } = {}) {
     for (const row of payload.data) {
       const id = typeof row?.id === 'string' ? row.id.trim() : '';
       if (!id || id.length > 256 || /[\x00-\x1f\x7f]/.test(id)) continue;
-      catalog.set(id, modelEntry(id, row));
+      catalog.set(id, modelEntry(id, row, context));
     }
     if (!catalog.size) throw new Error('此 12ZX 模型 API Key 没有可用模型，请检查分组和权限');
     return Object.fromEntries(catalog);

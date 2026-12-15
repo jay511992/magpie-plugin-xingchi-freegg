@@ -66,7 +66,7 @@ async function hostFixture(t, executable) {
         if (path === '/v1/models') {
           assert.equal(authorization, key(1));
           assert.equal(request.headers.cookie, undefined);
-          return json({ data: [{ id: 'gpt-6.1-sol' }, { id: 'gpt-6.3-astra' }] });
+          return json({ data: state.twelveModels ?? [{ id: 'gpt-6.1-sol' }, { id: 'gpt-6.3-astra' }] });
         }
         if (path === '/v1/responses') {
           assert.equal(authorization, key(1));
@@ -167,7 +167,7 @@ async function hostFixture(t, executable) {
   const suppliers = ['xingchi', 'chatflowsai', 'omniai', 'apifuli', 'apikey-casa', 'qingxiang', 'openminds', 'freegg', 'yonghe', 'jarvisai', 'twelvezx'];
   const hosts = [];
   const logs = [];
-  const launch = async () => {
+  const launch = async (options = {}) => {
     const child = spawn(executable.bun, ['run', '--preload', preload, executable.host], {
       cwd: directory, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...process.env, MAGPIE_FIXTURE_ORIGIN: origin },
@@ -209,7 +209,7 @@ async function hostFixture(t, executable) {
     });
     child.stderr.on('data', chunk => logs.push(chunk.toString()));
     const initialized = await host.rpc('init', { directory, authPath,
-      plugins: [{ spec: pluginPath, target: pluginPath, options: { bufferChatflowsStream: true } }],
+      plugins: [{ spec: pluginPath, target: pluginPath, options: { bufferChatflowsStream: true, ...options } }],
     });
     assert.ok(initialized.plugins.length >= 1);
     for (const plugin of initialized.plugins) assert.equal(plugin.error, undefined, plugin.error);
@@ -420,6 +420,42 @@ test('12ZX API-key-only accounts discover catalog and call model API without bec
   assert.deepEqual(catalog.models.map(model => model.id).sort(), ['gpt-6.1-sol', 'gpt-6.3-astra']);
   assert.equal(state.claimPosts, 0);
 });
+
+for (const { label, options, initial, added } of [
+  {
+    label: 'defaults to 400k for every model', options: {},
+    initial: { 'gpt-6.3-astra': 400000, 'gpt-6.1-sol': 400000 }, added: 400000,
+  },
+  {
+    label: 'applies a 600k override to existing and newly discovered models', options: { twelvezxContext: 600000 },
+    initial: { 'gpt-6.3-astra': 600000, 'gpt-6.1-sol': 600000 }, added: 600000,
+  },
+  {
+    label: 'preserves upstream limits and the 128k fallback when set to zero', options: { twelvezxContext: 0 },
+    initial: { 'gpt-6.3-astra': 128000, 'gpt-6.1-sol': 512000 }, added: 96000,
+  },
+]) {
+  test(`12ZX catalog context ${label}`, { timeout: 60000 }, async t => {
+    const executable = await runtime();
+    if (!executable) return t.skip('Set MAGPIE_HOST and MAGPIE_BUN to run the installed Magpie host');
+    const { launch, key, authPath, state, traffic } = await hostFixture(t, executable);
+    await writeFile(authPath, JSON.stringify({ 'twelvezx#catalog': { type: 'api', key: key(1) } }));
+    state.twelveModels = [{ id: 'gpt-6.3-astra' }, { id: 'gpt-6.1-sol', context_length: 512000 }];
+    const host = await launch(options);
+    const refresh = async () => {
+      const rows = await host.rpc('providers', { only: [], ask: ['twelvezx'], refresh: ['twelvezx'] });
+      const catalog = rows.find(provider => provider.id === 'twelvezx');
+      assert.equal(catalog.fellBack, false, catalog.listError);
+      return Object.fromEntries(catalog.models.map(({ id, context }) => [id, context]));
+    };
+
+    assert.deepEqual(await refresh(), initial);
+    state.twelveModels.push({ id: 'new-model', context_window: 96000 });
+    assert.deepEqual(await refresh(), { ...initial, 'new-model': added });
+    const getModels = { method: 'GET', path: '/v1/models', source: 'https://api.12zx.net', slot: 1 };
+    assert.deepEqual(traffic, [getModels, getModels]);
+  });
+}
 
 test('12ZX keeps an access-only web account for check-in while its token is active', { timeout: 60000 }, async t => {
   const executable = await runtime();

@@ -84,6 +84,12 @@ magpie plugin login twelvezx
 
 模型调用需要在 12ZX 控制台创建的模型 API Key，网页登录令牌不能代替它。在登录方式中选择“模型 API Key”即可单独接入模型；若希望同一账号同时显示模型和余额，选择“网页登录”，在可选输入框中填写模型 Key 后完成网页登录。旧网页登录账号没有模型 Key 时，可重新登录并填写该项。插件从 `/v1/models` 读取实际目录，支持本站的 Responses 和 Chat Completions 请求，不自动创建 Key 或探测模型。
 
+### 整站统一使用 400k 上下文
+
+12ZX 的所有模型默认按 **400000 tokens（400k）** 报告上下文长度，新刷出的模型也会使用同一设置，无需逐个修改。在 Magpie 的插件页打开「公益站管理」选项，修改 `twelvezxContext` 后刷新 12ZX 模型目录即可统一调整；填写整数 tokens，例如 `400000` 或 `600000`，不要填写 `400k`。设为 `0` 可关闭整站覆盖，改用站点目录提供的长度；目录未说明时沿用 `128000`。输出上限不会超过所配置的上下文。
+
+`twelvezxContext` 是插件的独立选项，不会自动同步供应商「高级设置」里的上下文值。Magpie 已有的单模型覆盖仍优先；若某个模型没有跟随统一值，请清除它的旧单模型覆盖。这里调整的是 Magpie 使用的目录规格，12ZX 上游实际能否接收 400k 输入仍以站点限制为准。
+
 ## 雍和AI：独立账号、模型目录与每日签到
 
 ```sh
@@ -133,7 +139,7 @@ copy(JSON.stringify({
 - 原七站与雍和AI 的模型规格和推理选项沿用基底；雍和AI 不发送工具能力探测请求，也暂不向 Magpie 声明模型支持工具调用。FreeGG 仅使用实时目录，通用规格为 `128000` 上下文、`32768` 输出。JarvisAI 仅读取实时模型目录，按站点文档设置 27 万 tokens 的会话上限；实际能力与额度以上游为准。
 
 ```sh
-magpie plugin options magpie-plugin-freemodel '{"historyPacking":true,"preserveMax":true,"codexAutoHandoff":false,"codexAutoOpen":true}'
+magpie plugin options magpie-plugin-freemodel '{"historyPacking":true,"preserveMax":true,"codexAutoHandoff":false,"codexAutoOpen":true,"twelvezxContext":400000}'
 ```
 
 `bufferChatflowsStream` 已移除，旧配置中保留该字段也会被忽略。
@@ -182,9 +188,15 @@ Windows 打包脚本生成 npm TGZ、ZIP 和可安装目录，位置记录在 `d
 - [ ] JarvisAI 选择“网页登录”方式配对模型 Key，确认浏览器登录成功后余额显示正确；仅 API Key 账号显示需要网页登录提示。
 - [ ] JarvisAI 当天已签到时不提交；执行一次自动签到并核对到账金额和重复调用状态；次日确认每日调度。
 - [ ] 12ZX 已有网页登录账号刷新余额，与官网数值一致且不触发签到；填写模型 API Key 后刷新目录，并完成一次普通模型请求。
+- [ ] 在「公益站管理」插件选项确认 `twelvezxContext: 400000`，刷新插件供应商 `twelvezx`（不是手动供应商 `12zx`）的目录；无单模型覆盖的已有模型和新模型均显示 400k。
 - [ ] 12ZX 手动登录后能保存同一账号；未签到时最多提交一次并确认网站记录。若没有续期 Cookie，访问令牌过期后需重新登录，因此不能保证次日无人值守签到。
 
 ## 更新说明
+
+### 0.15.10 · 2026-12-15
+
+- 新增 `twelvezxContext` 插件选项，默认 `400000`，统一覆盖 12ZX 全部模型的上下文长度，包括刷新后新增的模型。设为 `0` 可恢复站点目录规格和原有 128k 兜底。
+- 此选项独立于供应商高级设置；已有单模型覆盖仍按 Magpie 的优先级生效。仅修改本地模型规格，不改变上游实际容量。
 
 ### 0.15.9 · 2026-12-15
 
