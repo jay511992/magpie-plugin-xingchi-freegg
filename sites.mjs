@@ -53,6 +53,8 @@ export const SITES = Object.freeze({
       statusPath: "/redeem/checkin",
       claimPath: "/redeem/checkin",
     }),
+    // 签到状态接口实测常有数秒延迟，不能让通用的 3 秒窗口把签到卡片吞掉。
+    panelTimeoutMs: 12000,
     // 该站只适配签到和常规供应商能力，不做轮次学习与历史封装。
     conversationLimits: false,
   }),
@@ -67,6 +69,8 @@ export const SITES = Object.freeze({
       statusPath: "/redeem/checkin",
       claimPath: "/redeem/checkin",
     }),
+    // 与 Apifuli 同平台，状态接口同样可能超过 3 秒。
+    panelTimeoutMs: 12000,
     // 有签到，但不启用轮次学习与历史封装。
     conversationLimits: false,
     // magpie 的每日签到开关默认不含新供应商；这里在额度刷新时顺带补签。

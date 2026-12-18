@@ -185,10 +185,14 @@ async function requestPanelUrl(url, options = {}) {
 
   const text = await res.text()
   let parsed
+  let json = false
   try {
     parsed = JSON.parse(text)
+    json = parsed !== null && typeof parsed === "object"
   } catch {
     parsed = undefined
+    // 有些面板操作成功时只回 204 / 空白体；这仍是成功响应，HTML/WAF 页面不是。
+    if (text.trim() === "" && res.ok) json = true
   }
   const payload =
     parsed && typeof parsed === "object" && "data" in parsed ? parsed.data : parsed
@@ -196,15 +200,22 @@ async function requestPanelUrl(url, options = {}) {
   return {
     status: res.status,
     ok: res.ok,
+    json,
     code: parsed?.code,
     data: payload,
+    success: json ? parsed.success : undefined,
     reason: parsed && typeof parsed === "object" ? parsed.reason : undefined,
     message: parsed && typeof parsed === "object" ? parsed.message : undefined,
   }
 }
 
-function panelSucceeded({ ok, code }) {
-  return ok && (code === undefined || code === 0)
+function panelSucceeded(state) {
+  return Boolean(
+    state?.ok &&
+    state.json === true &&
+    state.success !== false &&
+    (state.code === undefined || state.code === 0),
+  )
 }
 
 async function panelRequest(panelBase, path, options = {}) {
@@ -251,6 +262,9 @@ function redeemCheckinData(state) {
   const streak = Number(status.consecutive_days)
   return {
     status,
+    valid: panelSucceeded(state) &&
+      typeof status.checked_in === "boolean" &&
+      typeof status.enabled === "boolean",
     enabled: status.enabled !== false,
     checkedIn: status.checked_in === true,
     amount: Number.isFinite(amount) ? amount : undefined,
@@ -1149,17 +1163,19 @@ async function autoRedeemCheckin(input, auth, panelBase, site, providerId, ua) {
     let done = false
     const nextAt = Date.now() + 30 * 60 * 1000
     try {
-      const signal = AbortSignal.timeout(5000)
+      const timeoutMs = site.panelTimeoutMs ?? 5000
+      const requestSignal = () => AbortSignal.timeout(timeoutMs)
       const read = (value) => panelRequest(
         panelBase,
         checkinStatusPath(site, mode),
-        { token: value, ua, signal },
+        { token: value, ua, signal: requestSignal() },
       )
       const state = await read(token)
       // 401 交给 auth.refresh / readPanelUsageWindows 处理，避免两个
       // 并发任务拿同一个 refresh_token 各换一次、互相作废。
-      if (!state.ok) return
+      if (!panelSucceeded(state)) return
       const summary = mode === "signin" ? signinCheckinData(state) : redeemCheckinData(state)
+      if (mode === "redeem" && !summary.valid) return
       if (!summary.enabled || summary.checkedIn) {
         done = true
         return
@@ -1167,8 +1183,16 @@ async function autoRedeemCheckin(input, auth, panelBase, site, providerId, ua) {
       const claim = await panelRequest(
         panelBase,
         site.checkin.claimPath,
-        { method: "POST", token, ua, signal },
+        { method: "POST", token, ua, signal: requestSignal(), ...(mode === "redeem" ? { redirect: "error" } : {}) },
       )
+      if (mode === "redeem") {
+        // POST 只代表提交过，必须回读网站状态才算完成；失败时留给
+        // 下一次额度刷新只读确认，不重复提交签到。
+        const confirmed = await read(token)
+        const after = redeemCheckinData(confirmed)
+        done = after.valid && after.checkedIn
+        return
+      }
       done = panelSucceeded(claim) || claim.status === 409 || claim.code === 409 ||
         claim.data?.already_checked_in === true ||
         /already|已签到|已领取/i.test(String(claim.message ?? claim.reason ?? ""))
@@ -1187,8 +1211,9 @@ async function readPanelUsageWindows(input, auth, panelBase, ua, site, providerI
   const token = String(panelTokenOf(auth) ?? "").trim()
   if (!token) return { windows: [], balance: undefined }
 
-  // 网关用量请求最多 9 秒；面板读取和续期共享 3 秒，给宿主的 20 秒上限留余量。
-  const signal = AbortSignal.timeout(3000)
+  // 面板读取和续期共用一个时限，给宿主的 20 秒上限留余量。兑换签到站
+  // （Apifuli / Apikey Casa）的状态接口常见数秒延迟，3 秒会让窗口白白消失。
+  const signal = AbortSignal.timeout(site.panelTimeoutMs ?? 3000)
   const mode = checkinMode(site)
   const read = (path, token) => panelRequest(panelBase, path, { token, ua, signal }).catch(() => null)
   const readCheckin = (token) => mode === "custom" || mode === "widget" || mode === "claim"
@@ -1214,6 +1239,7 @@ async function readPanelUsageWindows(input, auth, panelBase, ua, site, providerI
   }
 
   const windows = []
+  let redeemStatusSettled = false
   if (checkin?.ok) {
     if (mode === "claim") {
       const summary = claimCheckinData(checkin)
@@ -1245,7 +1271,9 @@ async function readPanelUsageWindows(input, auth, panelBase, ua, site, providerI
       }
     } else if (mode === "redeem" || mode === "signin") {
       const summary = mode === "signin" ? signinCheckinData(checkin) : redeemCheckinData(checkin)
-      if (summary.enabled) {
+      const valid = panelSucceeded(checkin) && (mode !== "redeem" || summary.valid)
+      if (mode === "redeem" && valid) redeemStatusSettled = true
+      if (valid && summary.enabled) {
         windows.push({
           name: "每日签到",
           display: summary.checkedIn
@@ -1271,6 +1299,14 @@ async function readPanelUsageWindows(input, auth, panelBase, ua, site, providerI
         })
       }
     }
+  }
+  if (mode === "redeem" && !redeemStatusSettled && checkin?.status !== 404) {
+    windows.push({
+      name: "每日签到",
+      display: "签到状态暂时无法确认，请刷新或到官网核对",
+      resetsAt: nextBeijingMidnight(),
+      aside: true,
+    })
   }
   const dedicated = profile?.ok ? Number(profile.data?.dedicated_balance) : NaN
   if (Number.isFinite(dedicated)) {
@@ -1908,6 +1944,9 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
             }
           }
           const summary = redeemCheckinData(state)
+          if (!summary.valid) {
+            return { outcome: "failed", message: "签到状态返回异常，未提交签到" }
+          }
           if (!summary.enabled) {
             return { outcome: "inactive", message: "站点当前没有开启每日签到活动" }
           }
@@ -1921,33 +1960,54 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
           }
 
           let claim
+          let claimError
           try {
-            claim = await panelRequest(panelBase, site.checkin.claimPath, { method: "POST", token, ua })
+            claim = await panelRequest(panelBase, site.checkin.claimPath, {
+              method: "POST", token, ua, signal, redirect: "error",
+            })
           } catch (err) {
-            return { outcome: "failed", message: `签到失败：${String(err?.message ?? err)}` }
+            claimError = err
           }
-          if (panelSucceeded(claim)) {
-            const credit = Number(claim.data?.reward ?? summary.amount)
-            const streak = Number(claim.data?.consecutive_days ?? summary.streak)
+
+          // POST 返回成功不代表站点真的入账。只读回查当天状态，以网站确认的
+          // checked_in 和奖励为准；提交结果不明时绝不再次 POST。
+          let confirmed
+          try {
+            confirmed = await panelRequest(panelBase, statusPath, { token, ua, signal })
+          } catch {
+            confirmed = undefined
+          }
+          const after = redeemCheckinData(confirmed)
+          const claimAlready = claim?.status === 409 || claim?.code === 409 ||
+            /already|已签到|已领取/i.test(String(claim?.message ?? claim?.reason ?? ""))
+          if (after.valid && after.checkedIn) {
+            if (claimAlready) {
+              return {
+                outcome: "done",
+                ...(after.streak !== undefined ? { streak: after.streak } : {}),
+                until: after.until,
+                message: "今天已经签过到了",
+              }
+            }
+            const credit = after.amount ?? summary.amount
+            const streak = after.streak ?? summary.streak
             return {
               outcome: "claimed",
               credit: Number.isFinite(credit) ? credit : undefined,
               streak: Number.isFinite(streak) ? streak : undefined,
-              until: summary.until,
-              message: `签到成功，获得 ¥${Number.isFinite(credit) ? credit : 0} 余额`,
+              until: after.until,
+              message: `签到成功${Number.isFinite(credit) ? `，获得 ¥${credit} 余额` : ""}`,
             }
           }
-          if (claim.status === 409 || claim.code === 409 ||
-              /already|已签到|已领取/i.test(String(claim.message ?? claim.reason ?? ""))) {
+          if (claimError) {
             return {
-              outcome: "done",
-              until: summary.until,
-              message: "今天已经签过到了",
+              outcome: "failed",
+              message: `签到提交结果未确认：${String(claimError?.message ?? claimError)}；请刷新或到官网核对`,
             }
           }
           return {
             outcome: "failed",
-            message: `签到失败：${claim.message ?? `HTTP ${claim.status}`}`,
+            message: "网站未确认签到成功，请刷新或到官网核对",
           }
         }
 
