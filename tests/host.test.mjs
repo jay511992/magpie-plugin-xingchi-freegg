@@ -442,6 +442,56 @@ test('FreeGG host keeps a fresh GitHub session without spending its refresh cook
   assert.equal(traffic.some(request => request.path === '/api/user/auth/refresh'), false);
 });
 
+test('FreeGG host persists each rotating cookie through access expiry and restart', { timeout: 60000 }, async t => {
+  const executable = await runtime();
+  if (!executable) return t.skip('Set MAGPIE_HOST and MAGPIE_BUN to run the installed Magpie host');
+  const { launch, traffic, token, refresh, state, authPath } = await hostFixture(t, executable);
+  const account = { provider: 'freegg', account: 'freegg#rotation' };
+  const site = { enabled: true, checked: true, refresh, access: token(1) };
+  state.freegg = site;
+  await writeFile(authPath, JSON.stringify({
+    [account.account]: {
+      type: 'oauth', accountId: '51', access: site.access, refresh, expires: Date.now() + 900_000,
+      metadata: { externalId: '51' },
+    },
+  }));
+  const host = await launch();
+  assert.equal((await host.rpc('usage', account)).balance, '15.00 USD');
+  assert.equal(state.refreshPosts, 0);
+
+  // Simulate the first short-lived access token expiring at the supplier.
+  site.access = null;
+  const renewed = await host.rpc('usage', account);
+  assert.equal(renewed.error, '');
+  assert.equal(renewed.balance, '15.00 USD');
+  assert.equal(state.refreshPosts, 1);
+  await host.stop();
+  const saved = JSON.parse(await readFile(authPath, 'utf8'))[account.account];
+  assert.equal(saved.refresh, site.refresh);
+  assert.notEqual(saved.refresh, refresh);
+  assert.equal(saved.access, site.access);
+
+  // Restart with the saved rotating cookie when that next access token is due.
+  site.access = null;
+  await writeFile(authPath, JSON.stringify({ [account.account]: { ...saved, expires: Date.now() - 1 } }));
+  const restarted = await launch();
+  const wallet = await restarted.rpc('usage', account);
+  assert.equal(wallet.error, '');
+  assert.equal(wallet.balance, '15.00 USD');
+  assert.equal(state.refreshPosts, 2);
+  assert.equal((await restarted.rpc('checkin', account)).outcome, 'done');
+  assert.equal(state.refreshPosts, 2);
+  await restarted.stop();
+  const restored = JSON.parse(await readFile(authPath, 'utf8'))[account.account];
+  assert.equal(restored.refresh, site.refresh);
+  assert.notEqual(restored.refresh, saved.refresh);
+  assert.equal(restored.access, site.access);
+  assert.equal(restored.expires, site.accessExpires * 1000);
+  assert.equal(restored.metadata.externalId, '51');
+  assert.ok(traffic.every(request => request.source === 'https://freegg.app'));
+  assert.ok(traffic.filter(request => request.method === 'POST').every(request => request.path === '/api/user/auth/refresh'));
+});
+
 test('12ZX registers model and balance support, renews once and keeps check-in across restart', { timeout: 60000 }, async t => {
   const executable = await runtime();
   if (!executable) return t.skip('Set MAGPIE_HOST and MAGPIE_BUN to run the installed Magpie host');

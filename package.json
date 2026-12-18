@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-freemodel",
-  "version": "0.15.12",
+  "version": "0.15.13",
   "description": "公益站管理：十一家独立公益站点供应商的 Magpie 插件",
   "type": "module",
   "main": "./index.mjs",

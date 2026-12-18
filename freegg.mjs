@@ -512,8 +512,8 @@ export async function createFreeggPlugin(input = {}, options = {}, { fetchImpl: 
   const methods = [
     ...(typeof browserLogin === 'function' ? [{
       id: 'github', type: 'oauth', label: 'FreeGG GitHub 登录（每日补贴）',
-      authorize: async () => {
-        const start = await browserLogin(site);
+      authorize: async (_values, { signal } = {}) => {
+        const start = await browserLogin(site, { signal });
         return typeof start === 'function' ? await start() : start;
       },
     }] : []),

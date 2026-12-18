@@ -26,7 +26,7 @@ import { readFile, writeFile } from "node:fs/promises"
 import { dirname, join as joinPath } from "node:path"
 import { fileURLToPath } from "node:url"
 
-import { openBrowserSession, captureFreeggSession, captureJarvisAISession, captureTwelveZXSession, startFreeggGithubOAuth } from "./browser.mjs"
+import { openBrowserSession, openFreeggGithubLogin, captureJarvisAISession, captureTwelveZXSession } from "./browser.mjs"
 import { countResponsesModelTurns, countUserInputs, isPersonalUserInput, packResponsesHistory } from "./history.mjs"
 import { createTurnLimitCache, isTurnLimit, parseTurnFeedback, turnLimitScope } from "./turn-limits.mjs"
 import { inspectStreamTurnLimit } from "./stream-limits.mjs"
@@ -1099,55 +1099,6 @@ async function browserAuthorize({ panelBase, userAgent, loginSite, name }) {
         await session.close()
       }
     },
-  }
-}
-
-// FreeGG 的 GitHub OAuth 登录：打开 /sign-in，用户完成 GitHub 授权后插件通过
-// CDP 读取轮换后的 new_api_refresh cookie（见 browser.mjs captureFreeggSession）。
-function freeggBrowserLogin(site) {
-  return async () => {
-    const origin = String(site?.panelOrigin ?? site?.origin ?? "https://freegg.app").replace(/\/+$/, "")
-    const session = await openBrowserSession(`${origin}/sign-in`, {
-      targetPrefix: `${origin}/`,
-    })
-    // 自动驱动 OAuth 前置步骤（申请 state 并跳 GitHub）。失败不阻断:
-    // 用户仍可在页面里手动点「Continue with GitHub」,此时插件只做捕获。
-    let autoNote = ""
-    try {
-      await startFreeggGithubOAuth({ ...session, origin })
-      autoNote = "已自动跳转 GitHub 授权页"
-    } catch (error) {
-      autoNote = `自动跳转未完成（${String(error?.message ?? error).slice(0, 200)}），请在页面里手动点击 GitHub 登录`
-    }
-    return {
-      url: "",
-      instructions: `在刚打开的浏览器窗口里完成 GitHub 登录 FreeGG（${new URL(origin).host}）。${autoNote} 完成后插件自动接手。`,
-      method: "auto",
-      opened: true,
-      callback: async () => {
-        try {
-          const found = await captureFreeggSession(session, { origin })
-          if (!found?.refresh) {
-            return { type: "failed", error: "登录超时了，请重新发起登录" }
-          }
-          return {
-            type: "success",
-            refresh: found.refresh,
-            expires: found.expires ?? 0,
-            access: found.access ?? "",
-            accountId: found.user?.id ? String(found.user.id) : undefined,
-            metadata: {
-              externalId: found.user?.id ? String(found.user.id) : undefined,
-              identityLabel: found.user?.username ?? undefined,
-            },
-          }
-        } catch (error) {
-          return { type: "failed", error: String(error?.message ?? error).slice(0, 500) }
-        } finally {
-          await session.close()
-        }
-      },
-    }
   }
 }
 
@@ -2576,7 +2527,7 @@ export const YonghePlugin = (input, options = {}) =>
   singleSitePlugin(input, options, SITES.yonghe)
 
 export const FreeggPlugin = (input, options = {}) =>
-  createFreeggPlugin(input, options, { browserLogin: freeggBrowserLogin })
+  createFreeggPlugin(input, options, { browserLogin: openFreeggGithubLogin })
 
 // JarvisAI 保留独立模型 Key 入口，并可用真实浏览器登录接入余额与签到。
 export const JarvisAIPlugin = (input, options = {}) =>

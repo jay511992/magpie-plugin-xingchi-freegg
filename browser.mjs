@@ -183,8 +183,7 @@ export function cdpEvaluate(
   })
 }
 
-// 通用 CDP 命令：openBrowserSession 的登录流程需要在同一页面连接上
-// 先触发 auth/refresh，再用 Network.getCookies 取轮换后的 cookie。
+// 通用 CDP 命令；登录捕获使用 Network/Cookie 接口读取浏览器已有的响应。
 export function cdpCommand(
   webSocketUrl,
   method,
@@ -818,149 +817,273 @@ export async function openBrowserSession(
   return session
 }
 
-// FreeGG (New API fork) 的持久凭据是 HttpOnly cookie `new_api_refresh`：
-// 页面内存里的 access token 只活 15 分钟，localStorage 里没有可保存的东西。
-// GitHub OAuth 回调不过 Turnstile，所以登录流程是：打开 /sign-in → 用户完成
-// GitHub 授权 → 页面内发一次 auth/refresh（满足 Origin 守卫）→ CDP 读 bundle
-// 校验登录成功 → Network.getCookies 读轮换后的 refresh cookie。
+// Observe FreeGG's own OAuth/refresh responses. Never inject another refresh:
+// the page coordinates single-use refresh cookies with other tabs, and a request
+// outside that coordination can invalidate the pair we are about to save.
 export async function captureFreeggSession(
   session,
   {
+    origin = session?.origin ?? "https://freegg.app",
     timeoutMs = 5 * 60 * 1000,
-    pollMs = 1500,
-    confirmRetryMs = 15_000,
-    eventGraceMs = 3_000,
+    pollMs = 100,
+    settleMs = 500,
+    signal,
+    onReady,
     WebSocketImpl = globalThis.WebSocket,
     cdpTargetImpl = cdpTarget,
   } = {},
 ) {
-  const origin = String(session?.origin ?? "https://freegg.app").replace(/\/+$/, "")
+  signal?.throwIfAborted()
+  const siteOrigin = new URL(origin).origin
   const port = Number(session?.port)
   if (!Number.isFinite(port) || port <= 0) throw new Error("FreeGG 登录会话缺少调试端口")
-  if (!origin) throw new Error("FreeGG 登录会话缺少站点地址")
   const deadline = Date.now() + timeoutMs
-  let bundle = null
-  let pageTarget = null
-  let rotatedFromEvent = null
-  let confirmBlocker = null
-  let nextConfirmAt = 0
-  let networkEnabled = false
-  let eventSocketUrl = null
-  let eventWs = null
-
-  // Network 事件监听:被动收集 confirm/回调响应里的 Set-Cookie(轮换 Cookie
-  // 的 Path=/api/user/auth,按首页 URL 查 Cookie jar 永远查不到;响应事件不受此限)。
-  function ensureNetworkListener(target) {
-    if (networkEnabled || !target?.webSocketDebuggerUrl) return
-    try {
-      eventSocketUrl = target.webSocketDebuggerUrl
-      eventWs = new WebSocketImpl(eventSocketUrl)
-      eventWs.onopen = () => {
-        eventWs.send(JSON.stringify({ id: 1, method: "Network.enable", params: {} }))
-      }
-      eventWs.onmessage = (event) => {
-        try {
-          const message = JSON.parse(String(event.data))
-          const headers = message?.params?.response?.headers ?? message?.params?.headers ?? {}
-          const raw = headers["set-cookie"] ?? headers["Set-Cookie"]
-          if (typeof raw === "string" && raw.includes("new_api_refresh=")) {
-            const match = raw.match(/new_api_refresh=([^;\s]+)/)
-            if (match?.[1] && match[1] !== rotatedFromEvent) rotatedFromEvent = match[1]
-          }
-        } catch {}
-      }
-      eventWs.onerror = () => {}
-      networkEnabled = true
-    } catch {}
+  let target
+  while (Date.now() < deadline && session?.isActive?.() !== false) {
+    signal?.throwIfAborted()
+    target = await cdpTargetImpl(port, `${siteOrigin}/`)
+    if (target?.webSocketDebuggerUrl) break
+    await new Promise(resolve => setTimeout(resolve, Math.min(pollMs, Math.max(1, deadline - Date.now()))))
   }
+  signal?.throwIfAborted()
+  if (!target?.webSocketDebuggerUrl) throw new Error("FreeGG 登录页未就绪或已关闭")
 
-  async function confirmLogin(target) {
-    if (Date.now() < nextConfirmAt) return
-    nextConfirmAt = Date.now() + confirmRetryMs
-    confirmBlocker = null
-    try {
-      const result = await cdpCommand(
-        target.webSocketDebuggerUrl,
-        "Runtime.evaluate",
-        {
-          expression:
-            'fetch("/api/user/auth/refresh",{method:"POST",credentials:"include"}).then(r=>r.json()).catch(e=>({error:String(e&&e.message||e)}))',
-          awaitPromise: true,
-          returnByValue: true,
-        },
-        8000,
-        WebSocketImpl,
-      )
-      const value = result?.result?.value
-      const data = value?.success === true ? value.data : null
-      if (data?.access_token && data?.session?.expires_at) {
-        bundle = data
-        pageTarget = target
+  return new Promise((resolve, reject) => {
+    let ws
+    let settled = false
+    let nextId = 1
+    let enableId
+    let pollTimer
+    let enableTimer
+    let generation = 0
+    let failedAfter = 0
+    let lastActivity = Date.now()
+    let candidate = null
+    let cookieLookup = null
+    const requests = new Map()
+    const active = new Set()
+    const extraCookies = new Map()
+    const bodies = new Map()
+    const timer = setTimeout(() => finish(new Error(candidate
+      ? "FreeGG 登录响应与当前会话 Cookie 未能配对，未保存账号，请重新发起登录"
+      : "FreeGG 登录超时，未收到完整的网页登录响应")), Math.max(1, deadline - Date.now()))
+
+    function finish(error, value) {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      clearTimeout(enableTimer)
+      clearTimeout(pollTimer)
+      signal?.removeEventListener("abort", abort)
+      try { ws?.close() } catch {}
+      if (error) reject(error)
+      else resolve(value)
+    }
+
+    function abort() {
+      finish(signal.reason instanceof Error ? signal.reason : new DOMException("FreeGG 登录已取消", "AbortError"))
+    }
+
+    function send(id, method, params = {}) {
+      try { ws.send(JSON.stringify({ id, method, params })) }
+      catch { finish(new Error("FreeGG 网页登录监听连接已断开")) }
+    }
+
+    function isAuthUrl(value) {
+      try {
+        const url = new URL(value)
+        return url.origin === siteOrigin && ["/api/oauth/github", "/api/user/auth/refresh"].includes(url.pathname)
+      } catch { return false }
+    }
+
+    function responseCookie(headers) {
+      const raw = Object.entries(headers ?? {}).find(([name]) => name.toLowerCase() === "set-cookie")?.[1]
+      return String(raw ?? "").match(/(?:^|[,;\s])new_api_refresh=([^;,\s]+)/)?.[1] ?? ""
+    }
+
+    function poll() {
+      if (settled) return
+      if (session?.isActive?.() === false) {
+        finish(new Error("FreeGG 登录浏览器已关闭，未完成会话交接"))
         return
       }
-      confirmBlocker = value?.message ?? value?.error ?? "续期未确认"
-    } catch (error) {
-      confirmBlocker = String(error?.message ?? error)
+      if (candidate && !active.size && !bodies.size && !cookieLookup && Date.now() - lastActivity >= settleMs) {
+        cookieLookup = { id: nextId++, generation }
+        send(cookieLookup.id, "Network.getCookies", { urls: [`${siteOrigin}/api/user/auth/refresh`] })
+      }
+      pollTimer = setTimeout(poll, Math.max(1, pollMs))
     }
-  }
 
-  while (Date.now() < deadline && !bundle) {
-    const target = await cdpTargetImpl(port, `${origin}/`)
-    if (target?.webSocketDebuggerUrl) {
-      ensureNetworkListener(target)
-      // new_api_has_session=1 是 HttpOnly 之外的可见提示 Cookie(实测
-      // document.cookie 能看到),出现即代表用户已登录;零请求、不触发限流。
-      try {
-        const hint = await cdpCommand(
-          target.webSocketDebuggerUrl,
-          "Runtime.evaluate",
-          { expression: 'document.cookie.includes("new_api_has_session")', returnByValue: true },
-          5000,
-          WebSocketImpl,
-        )
-        if (hint?.result?.value === true) {
-          await confirmLogin(target)
+    try { ws = new WebSocketImpl(target.webSocketDebuggerUrl) } catch (error) { finish(error); return }
+    signal?.addEventListener("abort", abort, { once: true })
+    if (signal?.aborted) { abort(); return }
+    ws.onopen = () => {
+      if (settled) return
+      enableId = nextId++
+      enableTimer = setTimeout(() => finish(new Error("无法监听 FreeGG 网页登录响应")), 5000)
+      send(enableId, "Network.enable")
+    }
+    ws.onerror = () => finish(new Error("FreeGG 网页登录监听连接失败"))
+    ws.onclose = () => finish(new Error("FreeGG 登录页已关闭，未完成会话交接"))
+    ws.onmessage = event => {
+      if (settled) return
+      let message
+      try { message = JSON.parse(String(event.data)) } catch { return }
+      if (message.id === enableId) {
+        clearTimeout(enableTimer)
+        if (message.error) { finish(new Error("无法监听 FreeGG 网页登录响应")); return }
+        try { onReady?.() } catch (error) { finish(error); return }
+        poll()
+        return
+      }
+      if (cookieLookup && message.id === cookieLookup.id) {
+        const lookup = cookieLookup
+        cookieLookup = null
+        if (message.error || !candidate || lookup.generation !== generation || active.size || bodies.size) return
+        const cookie = message.result?.cookies?.find(entry =>
+          entry.name === "new_api_refresh" && typeof entry.value === "string" && entry.value)
+        const paired = extraCookies.get(candidate.requestId) || requests.get(candidate.requestId)?.cookie
+        // The jar is authoritative, but must agree with this response's cookie:
+        // an earlier event (or an unfinished newer refresh) cannot donate a token.
+        if (candidate.expires <= Date.now() || !cookie || !paired || cookie.value !== paired ||
+            !cookie.value.startsWith(`${candidate.sid}.`)) return
+        finish(null, { access: candidate.data.access_token, refresh: cookie.value,
+          expires: candidate.expires, user: candidate.data.user })
+        return
+      }
+      if (bodies.has(message.id)) {
+        const requestId = bodies.get(message.id)
+        bodies.delete(message.id)
+        const request = requests.get(requestId)
+        if (message.error || !request || request.order <= failedAfter || typeof message.result?.body !== "string") return
+        try {
+          const raw = message.result.base64Encoded ? Buffer.from(message.result.body, "base64").toString("utf8") : message.result.body
+          const payload = JSON.parse(raw)
+          const data = payload?.success === true ? payload.data : null
+          const expires = freeggAccessExpiresAt(data, request.receivedAt)
+          if (typeof data?.access_token !== "string" || !data.access_token ||
+              typeof data.session?.sid !== "string" || !data.session.sid ||
+              !Number.isSafeInteger(data.user?.id) || data.user.id <= 0 || expires <= Date.now()) return
+          if (!candidate || request.order > candidate.order) {
+            candidate = { requestId, order: request.order, data, expires, sid: data.session.sid }
+          }
+        } catch {}
+        return
+      }
+      const params = message.params
+      if (message.method === "Network.requestWillBeSent" && isAuthUrl(params?.request?.url)) {
+        active.add(params.requestId)
+        lastActivity = Date.now()
+        generation++
+      } else if (message.method === "Network.responseReceived" && isAuthUrl(params?.response?.url)) {
+        lastActivity = Date.now()
+        generation++
+        if (params.response.status >= 200 && params.response.status < 300) {
+          requests.set(params.requestId, { order: generation, receivedAt: Date.now(), cookie: responseCookie(params.response.headers) })
+          active.add(params.requestId)
         }
-      } catch {
-        // 页面跳转中,下一轮再读。
+      } else if (message.method === "Network.responseReceivedExtraInfo") {
+        const cookie = responseCookie(params?.headers)
+        if (cookie && params.requestId) extraCookies.set(params.requestId, cookie)
+      } else if (message.method === "Network.loadingFinished" || message.method === "Network.loadingFailed") {
+        const wasActive = active.delete(params?.requestId)
+        if (wasActive) lastActivity = Date.now()
+        // A lost refresh response may have consumed the earlier cookie on the
+        // server. Do not hand that earlier pair to Magpie as a new login.
+        if (wasActive && message.method === "Network.loadingFailed") {
+          failedAfter = ++generation
+          candidate = null
+        }
+        if (message.method === "Network.loadingFinished" && requests.has(params?.requestId)) {
+          const id = nextId++
+          bodies.set(id, params.requestId)
+          send(id, "Network.getResponseBody", { requestId: params.requestId })
+        }
       }
     }
-    if (!bundle && confirmBlocker && Date.now() >= deadline - 1500) {
-      throw new Error(`FreeGG 登录确认失败:${confirmBlocker}`)
-    }
-    if (!bundle) await new Promise((resolve) => setTimeout(resolve, pollMs))
+  })
+}
+
+export async function openFreeggGithubLogin(
+  site,
+  {
+    signal: startSignal,
+    openBrowserImpl = openBrowserSession,
+    captureSessionImpl = captureFreeggSession,
+    startOAuthImpl = startFreeggGithubOAuth,
+  } = {},
+) {
+  const cancelled = { type: "failed", error: "FreeGG GitHub 登录已取消" }
+  if (startSignal?.aborted) return cancelled
+  const origin = new URL(site?.origin ?? "https://freegg.app").origin
+  const session = await openBrowserImpl(`${origin}/sign-in`, { targetPrefix: `${origin}/` })
+  const controller = new AbortController()
+  const signal = startSignal ? AbortSignal.any([startSignal, controller.signal]) : controller.signal
+  const navigation = new AbortController()
+  const navigationSignal = AbortSignal.any([signal, navigation.signal])
+  let closing
+  function close() {
+    signal.removeEventListener("abort", close)
+    return closing ??= Promise.resolve().then(() => session.close())
   }
-  if (!bundle) throw new Error("登录超时了,请重新发起登录")
-  if (!pageTarget?.webSocketDebuggerUrl) throw new Error("FreeGG 登录页已关闭,请重新登录")
-  // 轮换 Cookie 优先取确认响应事件里的(准确、新鲜),退回 Cookie jar
-  // 按 auth 路径查询。
-  const graceDeadline = Date.now() + eventGraceMs
-  let rotated = null
-  while (Date.now() < graceDeadline && !rotated) {
-    rotated = rotatedFromEvent
-    if (!rotated) {
-      try {
-        const cookieResult = await cdpCommand(
-          pageTarget.webSocketDebuggerUrl,
-          "Network.getCookies",
-          { urls: [`${origin}/api/user/auth/refresh`] },
-          5000,
-          WebSocketImpl,
-        )
-        rotated = (cookieResult?.cookies ?? []).find(
-          (entry) => entry.name === "new_api_refresh" && typeof entry.value === "string" && entry.value,
-        )?.value
-      } catch {}
+  signal.addEventListener("abort", close, { once: true })
+  let ready
+  const listening = new Promise(resolve => { ready = resolve })
+  // Start the observer before navigating away, including fast GitHub redirects.
+  // Also clean up if the host never asks for the callback.
+  let captureFinished = false
+  const capture = Promise.resolve().then(() => captureSessionImpl(session, { origin, signal, onReady: ready })).finally(() => {
+    captureFinished = true
+    navigation.abort()
+    return close()
+  })
+  capture.catch(() => {})
+  let autoNote = ""
+  try {
+    await Promise.race([listening, capture])
+    signal.throwIfAborted()
+    if (!captureFinished) {
+      const automatic = Promise.resolve().then(() => {
+        navigationSignal.throwIfAborted()
+        return startOAuthImpl({ ...session, origin }, { signal: navigationSignal })
+      }).then(() => {
+        autoNote = "已自动跳转 GitHub 授权页"
+      }, () => {
+        if (!captureFinished) autoNote = "请在页面里手动点击 GitHub 登录"
+      })
+      await Promise.race([automatic, capture])
     }
-    if (!rotated) await new Promise((resolve) => setTimeout(resolve, 50))
+    signal.throwIfAborted()
+  } catch (error) {
+    controller.abort()
+    await close()
+    return startSignal?.aborted ? cancelled : { type: "failed", error: String(error?.message ?? error).slice(0, 500) }
   }
-  if (!rotated) throw new Error("未能读取 FreeGG 会话 Cookie,请重新登录")
-  try { eventWs?.close() } catch {}
   return {
-    access: bundle.access_token,
-    refresh: rotated,
-    expires: freeggAccessExpiresAt(bundle),
-    user: bundle.user ?? null,
+    url: "",
+    instructions: `在刚打开的浏览器窗口里完成 GitHub 登录 FreeGG（${new URL(origin).host}）。${autoNote ? `${autoNote}。` : ""}完成后自动保存账号并关闭窗口。`,
+    method: "auto",
+    opened: true,
+    callback: async (_code, { signal: callbackSignal } = {}) => {
+      const cancel = () => controller.abort()
+      if (callbackSignal?.aborted) cancel()
+      else callbackSignal?.addEventListener("abort", cancel, { once: true })
+      try {
+        if (signal.aborted) return cancelled
+        const found = await capture
+        if (signal.aborted) return cancelled
+        return {
+          type: "success", refresh: found.refresh, access: found.access, expires: found.expires,
+          accountId: String(found.user.id),
+          metadata: { externalId: String(found.user.id), identityLabel: found.user.username },
+        }
+      } catch (error) {
+        return signal.aborted ? cancelled : { type: "failed", error: String(error?.message ?? error).slice(0, 500) }
+      } finally {
+        callbackSignal?.removeEventListener("abort", cancel)
+        await close()
+      }
+    },
   }
 }
 
@@ -972,6 +1095,7 @@ export async function captureFreeggSession(
 export async function startFreeggGithubOAuth(
   session,
   {
+    signal,
     readyTimeoutMs = 30_000,
     pollMs = 500,
     WebSocketImpl = globalThis.WebSocket,
@@ -983,6 +1107,7 @@ export async function startFreeggGithubOAuth(
   if (!Number.isFinite(port) || port <= 0) throw new Error("FreeGG 登录会话缺少调试端口")
   const deadline = Date.now() + readyTimeoutMs
   while (Date.now() < deadline) {
+    ensureActive()
     const ready = await evalOnPage().catch(() => null)
     if (ready === true) break
     await new Promise((resolve) => setTimeout(resolve, pollMs))
@@ -1010,6 +1135,7 @@ export async function startFreeggGithubOAuth(
     `https://github.com/login/oauth/authorize?client_id=${encodeURIComponent(clientId)}` +
     `&state=${encodeURIComponent(flowToken)}&scope=${encodeURIComponent("user:email")}`
   const target = await cdpTargetImpl(port, `${origin}/`)
+  ensureActive()
   if (!target?.webSocketDebuggerUrl) throw new Error("FreeGG 登录页已关闭,无法跳转 GitHub")
   await cdpCommand(
     target.webSocketDebuggerUrl,
@@ -1021,7 +1147,9 @@ export async function startFreeggGithubOAuth(
   return authorizeUrl
 
   async function evalOnPage(expression = "document.readyState === 'complete' || document.readyState === 'interactive'", timeout = 10000) {
+    ensureActive()
     const pageTarget = await cdpTargetImpl(port, `${origin}/`)
+    ensureActive()
     if (!pageTarget?.webSocketDebuggerUrl) throw new Error("未找到 FreeGG 登录页")
     const result = await cdpCommand(
       pageTarget.webSocketDebuggerUrl,
@@ -1031,5 +1159,10 @@ export async function startFreeggGithubOAuth(
       WebSocketImpl,
     )
     return result?.result?.value
+  }
+
+  function ensureActive() {
+    signal?.throwIfAborted()
+    if (session?.isActive?.() === false) throw new Error("FreeGG 登录浏览器已关闭")
   }
 }

@@ -190,6 +190,21 @@ test('FreeGG export includes the GitHub login method from the host factory', asy
   assert.equal(typeof github?.authorize, 'function');
 });
 
+test('FreeGG GitHub authorize forwards the host cancellation signal to browser login', async () => {
+  const { createFreeggPlugin } = await import(pathToFileURL(join(directory, 'freegg.mjs')).href);
+  const controller = new AbortController();
+  const expected = { opened: true, method: 'auto', callback: async () => ({ type: 'success' }) };
+  const plugin = await createFreeggPlugin({}, {}, {
+    fetchImpl: () => assert.fail('Authorize must not query a panel endpoint'),
+    browserLogin: async (_site, { signal }) => {
+      assert.equal(signal, controller.signal);
+      return expected;
+    },
+  });
+  const github = plugin.auth.methods.find(method => method.id === 'github');
+  assert.equal(await github.authorize({}, { signal: controller.signal }), expected);
+});
+
 test('FreeGG long-lived token reads only its owner balance and stays separate from model keys', async t => {
   const f = await fixture(t);
   assert.ok(f.plugin, 'FreeGG provider export is required');
