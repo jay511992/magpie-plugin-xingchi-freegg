@@ -44,3 +44,19 @@ test('GPT-6.3-Astra offers persistent for every shared provider and preserves it
   })));
   assert.equal(body.reasoning.effort, 'persistent');
 });
+
+test('GPT-6.2-Sol keeps the GPT-6 limits for every shared provider', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'magpie-reasoning-levels-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+
+  for (const [id, factory] of sharedProviders) {
+    const plugin = await factory({ directory });
+    const config = {};
+    await plugin.config(config);
+    const model = config.provider[id]?.models?.['gpt-6.2-sol'];
+    assert.ok(model, `${id} should register GPT-6.2-Sol`);
+    assert.deepEqual(model.limit, { context: 1050000, output: 128000 }, id);
+    assert.equal(model.reasoning, true, id);
+    assert.deepEqual(Object.keys(model.variants), ['low', 'medium', 'high', 'xhigh', 'max'], id);
+  }
+});
