@@ -1,23 +1,32 @@
-// 浏览器登录：起一个带调试端口的 Chrome/Edge，用 CDP 读页面里的会话令牌。
+// 浏览器登录：用系统默认的 Chromium 浏览器打开登录页，并复用其当前 profile 的登录态。
 //
 // 为什么不用邮箱密码直接登录：星驰面板的登录被 Cloudflare Turnstile 强制守着，
 // 程序化提交会被拒（POST /api/v1/auth/login 返回
 // "turnstile verification failed"）。真人用自己的浏览器点一下就绕开了。
 //
-// 做法与社区插件（opencode-agnes-auth 等）一致：
-//   1. 每次用全新的临时 user-data-dir 起一个浏览器窗口，打开登录页；
-//   2. 用户在窗口里正常登录；
-//   3. 插件轮询页面里的 localStorage，拿到 auth_token / refresh_token；
-//   4. 关掉浏览器，把令牌交给 magpie。
-//
-// 不复用旧 profile，避免添加账号时直接接收上次的令牌；关闭时清理本次目录。
+// 做法：
+//   1. 找到系统默认的 Chromium 浏览器，把当前 profile 的 Cookies / Local Storage
+//      等会话数据复制到临时目录；
+//   2. 用临时目录启动带调试端口的同一浏览器窗口，打开登录页；
+//   3. 已登录就直接捕获会话，未登录就在窗口里正常登录；
+//   4. 关掉浏览器并清理本次目录，不写回系统默认浏览器的 profile。
+// 默认浏览器不支持 CDP（Safari/Firefox）时，退回已安装的 Chrome/Edge 并尽量复用其 profile。
 
-import { spawn } from "node:child_process"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync } from "node:fs"
+import { spawn, spawnSync } from "node:child_process"
+import {
+  chmodSync,
+  copyFileSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+} from "node:fs"
 import { rm } from "node:fs/promises"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { freeggAccessExpiresAt } from "./freegg-session.mjs"
 
 const activeBrowsers = new Set()
@@ -29,9 +38,10 @@ process.once("exit", () => {
   }
 })
 
-export function browserArgs(profile, port, url) {
+export function browserArgs(profile, port, url, profileName = "") {
   return [
     `--user-data-dir=${profile}`,
+    ...(profileName ? [`--profile-directory=${profileName}`] : []),
     `--remote-debugging-port=${port}`,
     "--remote-debugging-address=127.0.0.1",
     "--no-first-run",
@@ -56,35 +66,273 @@ export function browserProfileDir(env = process.env, platform = process.platform
   )
 }
 
+function knownBrowserPath(kind, platform = process.platform, env = process.env) {
+  const home = env.HOME || ""
+  if (platform === "darwin") {
+    const app = {
+      chrome: ["Google Chrome.app", "Google Chrome"],
+      edge: ["Microsoft Edge.app", "Microsoft Edge"],
+      chromium: ["Chromium.app", "Chromium"],
+      brave: ["Brave Browser.app", "Brave Browser"],
+      vivaldi: ["Vivaldi.app", "Vivaldi"],
+    }[kind]
+    if (!app) return ""
+    return [
+      join("/Applications", app[0], "Contents", "MacOS", app[1]),
+      join(home, "Applications", app[0], "Contents", "MacOS", app[1]),
+    ].find((path) => existsSync(path)) ?? ""
+  }
+  if (platform === "win32") {
+    const relative = {
+      chrome: "Google/Chrome/Application/chrome.exe",
+      edge: "Microsoft/Edge/Application/msedge.exe",
+      chromium: "Chromium/Application/chrome.exe",
+      brave: "BraveSoftware/Brave-Browser/Application/brave.exe",
+      vivaldi: "Vivaldi/Application/vivaldi.exe",
+    }[kind]
+    if (!relative) return ""
+    const bases = [env.PROGRAMFILES, env["PROGRAMFILES(X86)"], env.LOCALAPPDATA].filter(Boolean)
+    return bases.map((base) => join(base, relative)).find((path) => existsSync(path)) ?? ""
+  }
+  const candidates = {
+    chrome: ["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable"],
+    edge: ["/usr/bin/microsoft-edge", "/usr/bin/microsoft-edge-stable"],
+    chromium: ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/snap/bin/chromium"],
+    brave: ["/usr/bin/brave-browser", "/usr/bin/brave"],
+    vivaldi: ["/usr/bin/vivaldi", "/usr/bin/vivaldi-stable"],
+  }[kind]
+  return candidates?.find((path) => existsSync(path)) ?? ""
+}
+
+function browserProfileRoots(platform = process.platform, env = process.env) {
+  const home = env.HOME || ""
+  if (platform === "darwin") {
+    const support = join(home, "Library/Application Support")
+    return {
+      chrome: join(support, "Google/Chrome"),
+      edge: join(support, "Microsoft Edge"),
+      chromium: join(support, "Chromium"),
+      brave: join(support, "BraveSoftware/Brave-Browser"),
+      vivaldi: join(support, "Vivaldi"),
+    }
+  }
+  if (platform === "win32") {
+    const local = env.LOCALAPPDATA || ""
+    return {
+      chrome: join(local, "Google/Chrome/User Data"),
+      edge: join(local, "Microsoft/Edge/User Data"),
+      chromium: join(local, "Chromium/User Data"),
+      brave: join(local, "BraveSoftware/Brave-Browser/User Data"),
+      vivaldi: join(local, "Vivaldi/User Data"),
+    }
+  }
+  const config = env.XDG_CONFIG_HOME || join(home, ".config")
+  return {
+    chrome: join(config, "google-chrome"),
+    edge: join(config, "microsoft-edge"),
+    chromium: join(config, "chromium"),
+    brave: join(config, "BraveSoftware/Brave-Browser"),
+    vivaldi: join(config, "vivaldi"),
+  }
+}
+
+export function browserProfileRoot(browserPath, platform = process.platform, env = process.env) {
+  const path = String(browserPath ?? "").replace(/\\/g, "/").toLowerCase()
+  const roots = browserProfileRoots(platform, env)
+  if (
+    path.includes("/google chrome.app/contents/macos/google chrome") ||
+    path.includes("/google/chrome/application/chrome.exe") ||
+    path.endsWith("/google-chrome") ||
+    path.endsWith("/google-chrome-stable")
+  ) {
+    return roots.chrome
+  }
+  if (
+    path.includes("/microsoft edge.app/contents/macos/microsoft edge") ||
+    path.includes("/microsoft/edge/application/msedge.exe") ||
+    path.endsWith("/microsoft-edge") ||
+    path.endsWith("/microsoft-edge-stable") ||
+    path.endsWith("/msedge")
+  ) {
+    return roots.edge
+  }
+  if (
+    path.includes("/chromium.app/contents/macos/chromium") ||
+    path.includes("/chromium/application/chrome.exe") ||
+    path.endsWith("/chromium") ||
+    path.endsWith("/chromium-browser")
+  ) {
+    return roots.chromium
+  }
+  if (
+    path.includes("/brave browser.app/contents/macos/brave browser") ||
+    path.includes("/brave-browser/application/brave.exe") ||
+    path.endsWith("/brave-browser") ||
+    path.endsWith("/brave")
+  ) {
+    return roots.brave
+  }
+  if (
+    path.includes("/vivaldi.app/contents/macos/vivaldi") ||
+    path.includes("/vivaldi/application/vivaldi.exe") ||
+    path.endsWith("/vivaldi") ||
+    path.endsWith("/vivaldi-stable")
+  ) {
+    return roots.vivaldi
+  }
+  return ""
+}
+
 export function findBrowser(platform = process.platform, env = process.env) {
   if (env.XINGCHI_BROWSER && existsSync(env.XINGCHI_BROWSER)) return env.XINGCHI_BROWSER
-  const home = env.HOME || ""
-  const candidates =
-    platform === "darwin"
-      ? [
-          "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-          "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-          "/Applications/Chromium.app/Contents/MacOS/Chromium",
-          "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-          join(home, "Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
-        ]
-      : platform === "win32"
-        ? [
-            join(env.PROGRAMFILES || "", "Google/Chrome/Application/chrome.exe"),
-            join(env["PROGRAMFILES(X86)"] || "", "Google/Chrome/Application/chrome.exe"),
-            join(env.LOCALAPPDATA || "", "Google/Chrome/Application/chrome.exe"),
-            join(env.PROGRAMFILES || "", "Microsoft/Edge/Application/msedge.exe"),
-            join(env["PROGRAMFILES(X86)"] || "", "Microsoft/Edge/Application/msedge.exe"),
-          ]
-        : [
-            "/usr/bin/google-chrome",
-            "/usr/bin/google-chrome-stable",
-            "/usr/bin/chromium",
-            "/usr/bin/chromium-browser",
-            "/snap/bin/chromium",
-            "/usr/bin/microsoft-edge",
-          ]
-  return candidates.find((path) => path && existsSync(path)) ?? ""
+  for (const kind of ["chrome", "edge", "chromium", "brave", "vivaldi"]) {
+    const path = knownBrowserPath(kind, platform, env)
+    if (path) return path
+  }
+  return ""
+}
+
+function runSync(command, args) {
+  try {
+    const result = spawnSync(command, args, { encoding: "utf8", timeout: 3000 })
+    return result.status === 0 ? result.stdout : ""
+  } catch {
+    return ""
+  }
+}
+
+export function defaultBrowser(platform = process.platform, env = process.env) {
+  if (env.XINGCHI_BROWSER && existsSync(env.XINGCHI_BROWSER)) {
+    return {
+      browser: env.XINGCHI_BROWSER,
+      profileRoot: browserProfileRoot(env.XINGCHI_BROWSER, platform, env),
+    }
+  }
+  let kind = ""
+  if (platform === "darwin") {
+    const plist = join(
+      env.HOME || "",
+      "Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist",
+    )
+    let handlers = []
+    try {
+      const parsed = JSON.parse(runSync("plutil", ["-convert", "json", "-o", "-", plist]))
+      handlers = Array.isArray(parsed?.LSHandlers) ? parsed.LSHandlers : []
+    } catch {}
+    const handler =
+      handlers.find((entry) => entry?.LSHandlerURLScheme === "https") ??
+      handlers.find((entry) => entry?.LSHandlerURLScheme === "http")
+    const bundleId = handler?.LSHandlerRoleAll ?? handler?.LSHandlerRoleViewer
+    kind = {
+      "com.google.chrome": "chrome",
+      "com.microsoft.edgemac": "edge",
+      "org.chromium.Chromium": "chromium",
+      "com.brave.Browser": "brave",
+      "com.vivaldi.Vivaldi": "vivaldi",
+    }[bundleId] ?? ""
+  } else if (platform === "win32") {
+    const output = runSync("reg", [
+      "query",
+      "HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\https\\UserChoice",
+      "/v",
+      "ProgId",
+    ])
+    const progId = output.match(/ProgId\s+REG_SZ\s+([^\r\n]+)/i)?.[1]?.trim().toLowerCase() ?? ""
+    kind = progId.startsWith("chromehtml")
+      ? "chrome"
+      : progId.startsWith("msedgehtm")
+        ? "edge"
+        : progId.startsWith("bravehtml")
+          ? "brave"
+          : progId.startsWith("chromiumhtm")
+            ? "chromium"
+            : progId.startsWith("vivaldi")
+              ? "vivaldi"
+              : ""
+  } else {
+    let desktop = runSync("xdg-settings", ["get", "default-web-browser"]).trim().toLowerCase()
+    if (!desktop) {
+      desktop = runSync("xdg-mime", ["query", "default", "x-scheme-handler/https"]).trim().toLowerCase()
+    }
+    kind = desktop.includes("google-chrome")
+      ? "chrome"
+      : desktop.includes("microsoft-edge") || desktop.includes("msedge")
+        ? "edge"
+        : desktop.includes("brave")
+          ? "brave"
+          : desktop.includes("vivaldi")
+            ? "vivaldi"
+            : desktop.includes("chromium")
+              ? "chromium"
+              : ""
+  }
+  const browser = kind ? knownBrowserPath(kind, platform, env) : ""
+  if (browser) {
+    return { browser, profileRoot: browserProfileRoots(platform, env)[kind] }
+  }
+  const fallback = findBrowser(platform, env)
+  return {
+    browser: fallback,
+    profileRoot: fallback ? browserProfileRoot(fallback, platform, env) : "",
+  }
+}
+
+export function defaultBrowserProfile(profileRoot) {
+  if (!profileRoot) return ""
+  let name = ""
+  try {
+    const state = JSON.parse(readFileSync(join(profileRoot, "Local State"), "utf8"))
+    if (typeof state?.profile?.last_used === "string") name = state.profile.last_used
+  } catch {}
+  const usable = (candidate) =>
+    Boolean(candidate) &&
+    existsSync(join(profileRoot, candidate)) &&
+    (existsSync(join(profileRoot, candidate, "Cookies")) ||
+      existsSync(join(profileRoot, candidate, "Network", "Cookies")) ||
+      existsSync(join(profileRoot, candidate, "Local Storage")))
+  if (usable(name)) return name
+  if (usable("Default")) return "Default"
+  try {
+    const found = readdirSync(profileRoot, { withFileTypes: true })
+      .find((entry) => entry.isDirectory() && usable(entry.name))
+    if (found) return found.name
+  } catch {}
+  return ""
+}
+
+export function seedBrowserProfile(sourceRoot, destinationRoot, profile = defaultBrowserProfile(sourceRoot)) {
+  if (!sourceRoot || !profile) return ""
+  const sourceProfile = join(sourceRoot, profile)
+  if (!existsSync(sourceProfile)) return ""
+  const copyFileIfPresent = (source, destination) => {
+    if (!existsSync(source)) return
+    try {
+      mkdirSync(dirname(destination), { recursive: true })
+      copyFileSync(source, destination)
+    } catch {}
+  }
+  copyFileIfPresent(join(sourceRoot, "Local State"), join(destinationRoot, "Local State"))
+  const destinationProfile = join(destinationRoot, profile)
+  mkdirSync(destinationProfile, { recursive: true, mode: 0o700 })
+  for (const relative of [
+    "Cookies",
+    "Cookies-journal",
+    "Cookies-wal",
+    "Cookies-shm",
+    "Network/Cookies",
+    "Network/Cookies-journal",
+    "Network/Cookies-wal",
+    "Network/Cookies-shm",
+  ]) {
+    copyFileIfPresent(join(sourceProfile, relative), join(destinationProfile, relative))
+  }
+  const localStorage = join(sourceProfile, "Local Storage")
+  if (existsSync(localStorage)) {
+    try {
+      cpSync(localStorage, join(destinationProfile, "Local Storage"), { recursive: true })
+    } catch {}
+  }
+  return profile
 }
 
 export function freePort() {
@@ -260,6 +508,51 @@ function parseJarvisAuthBundle(body) {
     expiresAt: Date.now() + expiresIn * 1000,
     email: typeof data?.user?.email === "string" ? data.user.email : undefined,
     user: data?.user && typeof data.user === "object" ? data.user : undefined,
+  }
+}
+
+function jwtExpiresAt(token) {
+  const part = String(token ?? "").split(".")[1]
+  if (!part) return 0
+  try {
+    const payload = JSON.parse(
+      Buffer.from(part.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8"),
+    )
+    const exp = Number(payload?.exp)
+    return Number.isFinite(exp) && exp > 0 ? exp * 1000 : 0
+  } catch {
+    return 0
+  }
+}
+
+function parseJarvisAuthStorage(entries) {
+  if (!Array.isArray(entries)) return null
+  const values = new Map()
+  for (const entry of entries) {
+    if (Array.isArray(entry) && typeof entry[0] === "string") values.set(entry[0], entry[1])
+  }
+  const accessToken = typeof values.get("auth_token") === "string" ? values.get("auth_token").trim() : ""
+  const refreshToken = typeof values.get("refresh_token") === "string" ? values.get("refresh_token").trim() : ""
+  if (!accessToken || !refreshToken) return null
+  const stored = Number(values.get("token_expires_at"))
+  const expiresAt =
+    Number.isFinite(stored) && stored > 0
+      ? stored < 1e12
+        ? stored * 1000
+        : stored
+      : jwtExpiresAt(accessToken)
+  if (!expiresAt || expiresAt <= Date.now()) return null
+  let user
+  try {
+    const raw = values.get("auth_user")
+    if (typeof raw === "string" && raw) user = JSON.parse(raw)
+  } catch {}
+  return {
+    accessToken,
+    refreshToken,
+    expiresAt,
+    email: typeof user?.email === "string" ? user.email : undefined,
+    user: user && typeof user === "object" ? user : undefined,
   }
 }
 
@@ -474,6 +767,8 @@ export async function captureTwelveZXSession(
         const accessToken = message.result?.entries?.find(entry =>
           Array.isArray(entry) && entry[0] === 'access_token' && typeof entry[1] === 'string')?.[1]?.trim();
         if (!message.error && accessToken) {
+          const expiresAt = jwtExpiresAt(accessToken);
+          if (expiresAt && expiresAt <= Date.now()) return;
           bundle = { accessToken };
           requestCookies();
           waitForRefreshCookie();
@@ -539,9 +834,9 @@ export async function captureTwelveZXSession(
   });
 }
 
-// JarvisAI login responses already contain access_token, refresh_token and expires_in.
-// Capture those responses through CDP's Network domain so Cloudflare and the site
-// handle the login normally; this path never evaluates page JavaScript or storage.
+// JarvisAI 的登录/续期响应包含 access_token、refresh_token 和 expires_in。
+// 通过 CDP 的 Network 域被动读取响应；复用默认浏览器已登录的会话时，
+// 再用 DOMStorage 读取页面已有的 localStorage，不执行页面 JavaScript。
 export async function captureJarvisAISession(
   session,
   {
@@ -570,8 +865,11 @@ export async function captureJarvisAISession(
     let ws
     let settled = false
     let nextId = 1
-    let enableId = 0
+    const enableIds = new Map()
     let enableTimer
+    let pollTimer
+    let storageAvailable = false
+    let storageLookup = 0
     const timer = setTimeout(() => finish(new Error("JarvisAI 网页登录超时，请重新发起登录")), Math.max(1, deadline - Date.now()))
     const requests = new Map()
     const inFlight = new Set()
@@ -582,11 +880,29 @@ export async function captureJarvisAISession(
       settled = true
       clearTimeout(timer)
       clearTimeout(enableTimer)
+      clearTimeout(pollTimer)
       try {
         ws?.close()
       } catch {}
       if (error) reject(error)
       else resolve(value)
+    }
+
+    function poll() {
+      if (settled) return
+      if (session?.isActive?.() === false) {
+        finish(new Error("JarvisAI 登录浏览器已关闭，未捕获到完整登录响应"))
+        return
+      }
+      if (storageAvailable && !storageLookup) {
+        storageLookup = nextId++
+        ws.send(JSON.stringify({
+          id: storageLookup,
+          method: "DOMStorage.getDOMStorageItems",
+          params: { storageId: { securityOrigin: siteOrigin, isLocalStorage: true } },
+        }))
+      }
+      pollTimer = setTimeout(poll, Math.max(10, pollMs))
     }
 
     try {
@@ -597,9 +913,13 @@ export async function captureJarvisAISession(
     }
 
     ws.onopen = () => {
-      enableId = nextId++
+      const networkId = nextId++
+      const storageId = nextId++
+      enableIds.set(networkId, "Network.enable")
+      enableIds.set(storageId, "DOMStorage.enable")
       enableTimer = setTimeout(() => finish(new Error("无法监听 JarvisAI 网页登录响应")), 5000)
-      ws.send(JSON.stringify({ id: enableId, method: "Network.enable", params: {} }))
+      ws.send(JSON.stringify({ id: networkId, method: "Network.enable", params: {} }))
+      ws.send(JSON.stringify({ id: storageId, method: "DOMStorage.enable", params: {} }))
     }
     ws.onerror = () => finish(new Error("JarvisAI 网页登录监听连接失败"))
     ws.onclose = () => {
@@ -613,9 +933,27 @@ export async function captureJarvisAISession(
         return
       }
 
-      if (message.id === enableId) {
-        clearTimeout(enableTimer)
-        if (message.error) finish(new Error("无法监听 JarvisAI 网页登录响应"))
+      if (enableIds.has(message.id)) {
+        const method = enableIds.get(message.id)
+        enableIds.delete(message.id)
+        if (message.error && method === "Network.enable") {
+          finish(new Error("无法监听 JarvisAI 网页登录响应"))
+          return
+        }
+        if (method === "DOMStorage.enable" && !message.error) storageAvailable = true
+        if (enableIds.size === 0) {
+          clearTimeout(enableTimer)
+          poll()
+        }
+        return
+      }
+
+      if (storageLookup && message.id === storageLookup) {
+        storageLookup = 0
+        if (!message.error) {
+          const found = parseJarvisAuthStorage(message.result?.entries)
+          if (found) finish(null, found)
+        }
         return
       }
 
@@ -692,12 +1030,20 @@ export async function waitForBrowserSession(
         try {
           email = value?.user ? JSON.parse(String(value.user))?.email : undefined
         } catch {}
-        const expiresAt = Number(value?.expiresAt)
-        return {
-          accessToken: access,
-          refreshToken: typeof value?.refresh === "string" ? value.refresh.trim() : "",
-          email: typeof email === "string" ? email : undefined,
-          expiresAt: Number.isFinite(expiresAt) && expiresAt > 0 ? expiresAt : 0,
+        const rawExpiresAt = Number(value?.expiresAt)
+        const expiresAt =
+          Number.isFinite(rawExpiresAt) && rawExpiresAt > 0
+            ? rawExpiresAt < 1e12
+              ? rawExpiresAt * 1000
+              : rawExpiresAt
+            : 0
+        if (!expiresAt || expiresAt > Date.now()) {
+          return {
+            accessToken: access,
+            refreshToken: typeof value?.refresh === "string" ? value.refresh.trim() : "",
+            email: typeof email === "string" ? email : undefined,
+            expiresAt,
+          }
         }
       }
       lastFatalText = ""
@@ -722,12 +1068,17 @@ export async function waitForBrowserSession(
 
 export async function openBrowserSession(
   url,
-  { targetPrefix = "https://xingchiapi.com/", profileDir: profileRoot = browserProfileDir() } = {},
+  {
+    targetPrefix = "https://xingchiapi.com/",
+    profileDir: profileRoot = browserProfileDir(),
+    reuseProfile = true,
+  } = {},
 ) {
-  const browser = findBrowser()
+  const choice = defaultBrowser()
+  const browser = choice.browser
   if (!browser) {
     throw new Error(
-      "Chrome or Edge was not found; set XINGCHI_BROWSER or use the token sign-in",
+      "Chrome, Edge or another Chromium browser was not found; set XINGCHI_BROWSER or use the token sign-in",
     )
   }
   const port = await freePort()
@@ -737,7 +1088,14 @@ export async function openBrowserSession(
     chmodSync(profileDir, 0o700)
   } catch {}
 
-  const child = spawn(browser, browserArgs(profileDir, port, url), {
+  let profileName = ""
+  if (reuseProfile && choice.profileRoot) {
+    try {
+      profileName = seedBrowserProfile(choice.profileRoot, profileDir)
+    } catch {}
+  }
+
+  const child = spawn(browser, browserArgs(profileDir, port, url, profileName), {
     stdio: "ignore",
     detached: false,
   })
@@ -1061,7 +1419,7 @@ export async function openFreeggGithubLogin(
   }
   return {
     url: "",
-    instructions: `在刚打开的浏览器窗口里完成 GitHub 登录 FreeGG（${new URL(origin).host}）。${autoNote ? `${autoNote}。` : ""}完成后自动保存账号并关闭窗口。`,
+    instructions: `在刚打开的浏览器窗口里完成 GitHub 登录 FreeGG（${new URL(origin).host}），已登录会自动复用。${autoNote ? `${autoNote}。` : ""}完成后自动保存账号并关闭窗口。`,
     method: "auto",
     opened: true,
     callback: async (_code, { signal: callbackSignal } = {}) => {
