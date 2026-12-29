@@ -507,7 +507,7 @@ export async function createJarvisAIPlugin(
 
     return {
       url: '',
-      instructions: '在刚打开的浏览器里手动完成 Cloudflare 验证和 JarvisAI 登录；成功后插件会保存网站会话和模型 Key。',
+      instructions: '在刚打开的浏览器里完成 Cloudflare 验证和 JarvisAI 登录，已登录会自动复用；成功后插件会保存网站会话和模型 Key。',
       method: 'auto',
       opened: true,
       callback: async () => {

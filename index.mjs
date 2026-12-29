@@ -1072,7 +1072,7 @@ async function browserAuthorize({ panelBase, userAgent, loginSite, name }) {
   return {
     url: "",
     instructions:
-      `在刚打开的浏览器窗口里登录 ${name}（${new URL(loginSite).host}），登录完插件会自动接手。`,
+      `在刚打开的浏览器窗口里登录 ${name}（${new URL(loginSite).host}），已登录会自动复用；完成后插件会自动接手。`,
     method: "auto",
     opened: true,
     callback: async () => {
@@ -1082,25 +1082,44 @@ async function browserAuthorize({ panelBase, userAgent, loginSite, name }) {
           return { type: "failed", error: "登录超时了，请重新发起登录" }
         }
         const ua = resolveBlindUserAgent(userAgent)
-        const key = await resolvePanelApiKey(panelBase, found.accessToken, ua)
+        let token = found.accessToken
+        let refreshToken = found.refreshToken
+        let expires = found.expiresAt ?? 0
+        let key = await resolvePanelApiKey(panelBase, token, ua)
+        if (!key && refreshToken) {
+          const self = await panelRequest(panelBase, "/user/self", {
+            token,
+            ua,
+            signal: AbortSignal.timeout(8000),
+          }).catch(() => null)
+          if (self && (self.status === 401 || self.code === 401)) {
+            const renewed = await refreshPanelSession(panelBase, refreshToken, ua)
+            if (renewed?.accessToken) {
+              token = renewed.accessToken
+              refreshToken = renewed.refreshToken || refreshToken
+              expires = renewed.expiresAt || expires
+              key = await resolvePanelApiKey(panelBase, token, ua)
+            }
+          }
+        }
         if (!key) {
           return {
             type: "failed",
             error: "未能确认可用的 API key，请重试登录或使用面板中已绑定分组的 key",
           }
         }
-        const { groupKeys, keyGroups } = await ensureGroupKeys(panelBase, found.accessToken, ua, key)
+        const { groupKeys, keyGroups } = await ensureGroupKeys(panelBase, token, ua, key)
         return {
           type: "success",
           access: key,
-          refresh: found.refreshToken,
-          expires: found.expiresAt ?? 0,
-          panelToken: found.accessToken,
+          refresh: refreshToken,
+          expires,
+          panelToken: token,
           accountId: found.email,
           metadata: {
             email: found.email,
-            panelToken: found.accessToken,
-            refreshToken: found.refreshToken,
+            panelToken: token,
+            refreshToken,
             groupKeys,
             primaryGroup: keyGroups[key] ?? 0,
           },
